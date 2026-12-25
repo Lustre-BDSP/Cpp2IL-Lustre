@@ -312,8 +312,9 @@ public static class Arm64HfaRecovery
                 // (gap-calls r12) per call site, also a closed generic struct of 9..16 bytes that is no HFA (ValueTuple<string, string>,
                 // KeyValuePair<int, string>): its per-instantiation layout. Only X1 is written here (the call clobbers it natively), so a
                 // body that never reads X1 after the call is unchanged; one that did read the stale pre-call X1 now reads Item2
-                else if(instruction.OpCode==OpCode.Call && (Arm64CallingConventionResolver.PairSize(target.ReturnType)>0
-                        ? ReturnPairFields(target.ReturnType) : GenericReturnPairFields(target.ReturnType, structHalves: true)) is { } pairFields
+                // (honey) also a closed generic pair whose struct field fills no half by itself (Nullable<HONEY_DATA>: a 12-byte value,
+                // has_value at 12): X1 stayed the pre-call value (`mov x1, xzr`, the MethodInfo), `tst x1, #0xff00000000` became 0 & mask
+                else if(instruction.OpCode==OpCode.Call && ReturnedPairFields(target.ReturnType) is { } pairFields
                     && instruction.Destination is Register { Name: "X0" } x0)
                 {
                     var suffix=PackPair(method,new Pair(x0,target.ReturnType,0,pairFields),ref serial,onlyHalf:1).ToList();
@@ -1366,6 +1367,17 @@ public static class Arm64HfaRecovery
         }
         return list.Count > 0 ? list.ToArray() : null;
     }
+
+    // what the halves X0:X1 of a returned 9..16-byte struct hold; null: not such a struct, or a layout that is not known
+    internal static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? ReturnedPairFields(TypeAnalysisContext type)
+        => Arm64CallingConventionResolver.PairSize(type) > 0 ? ReturnPairFields(type)
+            : GenericReturnPairFields(type, structHalves: true) ?? NestedGenericPairFields(type);
+
+    // (honey) a closed generic struct with a struct field that lies across the halves, or shares one: its leaves. The field may be a
+    // framework type's private one (Nullable<T>.value): NullableFieldReadRecovery reads it through the public member.
+    private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? NestedGenericPairFields(TypeAnalysisContext type)
+        => Arm64CallingConventionResolver.GenericCallSitePair(type) && NestedPairLeaves(type) is { } leaves
+            ? leaves.Select(l => (l.Field, l.Offset, l.Size, l.Type)).ToArray() : null;
 
     private static (FieldAnalysisContext, long, int, TypeAnalysisContext)[]? ReturnPairFields(TypeAnalysisContext type)
     {

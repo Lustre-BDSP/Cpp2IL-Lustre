@@ -81,6 +81,46 @@ public class Arm64HfaRecoveryTests
         Assert.That(((Register)call.Destination!).Name,Does.StartWith("hfa_result_"));
     }
 
+    // Nullable<12-byte struct>: {value, bool has_value at 12} comes back in X0:X1, the value lying across both. `tst x1, #0xff00000000`
+    // (HoneyWork.GetHoneyData(zone).HasValue) read the X1 of before the call, the zeroed MethodInfo, and was always false.
+    [TestCase("UnityEngine.Vector3Int",new long[]{8,12})]     // value.z | has_value << 32
+    [TestCase("System.Int64",new long[]{8})]                  // the layout known before: has_value alone
+    [TestCase("UnityEngine.Vector3",new long[0])]             // a float struct inside is not laid out here: X1 is left as it was
+    [TestCase("System.Decimal",new long[0])]                  // 24 bytes: not returned in registers
+    [TestCase("System.Int32",new long[0])]                    // 8 bytes: X0 alone
+    public void ReturnedNullableKeepsItsUpperHalf(string value,long[] offsets)
+    {
+        var app=TestGameLoader.LoadSimple2019Game();app.InstructionSet=new NewArmV8InstructionSet();
+        TypeAnalysisContext Named(string name)=>app.Assemblies.SelectMany(a=>a.Types).First(t=>t.FullName==name);
+        var nullable=Named("System.Nullable`1").MakeGenericInstanceType([Named(value)]);
+        var owner=new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly,"Test","PairCalls",app.SystemTypes.SystemObjectType,TypeAttributes.Public);
+        var target=owner.InjectMethodContext("Get",nullable,MethodAttributes.Public|MethodAttributes.Static);
+        const ulong address=0xDEADBEE0;app.MethodsByAddress[address]=[target];
+        var caller=owner.InjectMethodContext("Caller",app.SystemTypes.SystemVoidType,MethodAttributes.Public|MethodAttributes.Static);
+        var x0=new Register(null,"X0");
+        var test=new Instruction(2,OpCode.And,new Register(null,"TEMP"),new Register(null,"X1"),new Immediate(0xFF00000000));
+        caller.ControlFlowGraph=new([new(0,OpCode.Move,new Register(null,"X1"),new Immediate(0)),
+            new(1,OpCode.Call,new Immediate((long)address),x0),test,new(3,OpCode.Return)]);
+        Arm64HfaRecovery.Run(caller);
+        var graph=caller.ControlFlowGraph;
+        var call=graph.Blocks.Single(b=>b.Instructions.Any(i=>i.OpCode==OpCode.Call));
+        var after=call.Successors.Single();
+        if(offsets.Length==0)
+        {
+            Assert.That(after.Instructions,Does.Contain(test));
+            Assert.That(graph.Instructions.Count(i=>i.Destination is Register {Name:"X1"}),Is.EqualTo(1));
+            return;
+        }
+        // the projection stands between the call and the reader, and reads the result only
+        Assert.That(after.Successors.Single().Instructions,Does.Contain(test));
+        Assert.That(((Register)after.Instructions.Last().Destination!).Name,Is.EqualTo("X1"));
+        var reads=after.Instructions.SelectMany(i=>i.Operands.OfType<MemoryOperand>()).ToList();
+        Assert.That(reads.Select(m=>m.Addend),Is.EqualTo(offsets));
+        Assert.That(reads.All(m=>m.Base is Register {Name:"X0"}),Is.True);
+        Assert.That(after.Instructions.Where(i=>i.OpCode==OpCode.ShiftLeft).Select(i=>((Immediate)i.Operands[2]).Value),
+            Is.EqualTo(offsets.Length==2?new long[]{32}:new long[0]));
+    }
+
     [Test]
     public void CalleeProjectsIncomingVectorAndPacksReturn()
     {
