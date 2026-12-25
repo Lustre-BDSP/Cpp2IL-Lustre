@@ -90,15 +90,13 @@ public static class LocalVariables
             var thisOperand = (Register)method.ParameterOperands[0];
             var thisLocal = method.Locals.FirstOrDefault(l => l.Register.Number == thisOperand.Number && l.Register.Version == -1);
 
+            // (BDSP) no entry-version local means the method never reads `this`: nothing to warn about, and the warning marked
+            // ~1,000 otherwise sound bodies as failed
             if (thisLocal != null)
             {
                 thisLocal.Name = "this";
                 thisLocal.IsThis = true;
                 paramLocals.Add(thisLocal);
-            }
-            else
-            {
-                method.AddWarning($"'this' local not found (operand: {thisOperand})");
             }
         }
 
@@ -225,8 +223,8 @@ public static class LocalVariables
     /// <see cref="MetadataResolver.ResolveFieldOffsets"/> turn <c>[base + offset]</c> into a
     /// <see cref="FieldReference"/>, a resolved field load types its result with the field's type,
     /// and that result is in turn the base of the next access (directly, or after flowing through
-    /// moves/phis). Both steps are monotonic - each only ever resolves an operand or fills a
-    /// previously-unknown type - so the loop converges.
+    /// moves/phis). Ordinary inference only fills unknown types; an exact scalar field load can
+    /// also widen a consumer-inferred storage hint. Those widths strictly increase, so the loop converges.
     /// </summary>
     public static void ResolveTypesAndFields(MethodAnalysisContext method)
     {
@@ -235,14 +233,14 @@ public static class LocalVariables
                 destination.Type=value.Type;
         // Seed types from fixed ground truth - the method's own signature, and type-metadata global
         // loads. Applied once up front and, being applied first, they win over anything inferred later.
-        ZeroEdgeReturnRecovery.Run(method);
-        PropagateFromReturn(method);
-        PropagateFromParameters(method);
-        SeedRuntimeClassTypes(method);
-        SeedNewobjResults(method);
-        SeedMethodInfoTypes(method);
-        SeedComparisonResults(method);
-        SeedFloatLiterals(method);
+        ZeroEdgeReturnRecovery.Run(method); AnalysisProfiler.Here();
+        PropagateFromReturn(method); AnalysisProfiler.Here();
+        PropagateFromParameters(method); AnalysisProfiler.Here();
+        SeedRuntimeClassTypes(method); AnalysisProfiler.Here();
+        SeedNewobjResults(method); AnalysisProfiler.Here();
+        SeedMethodInfoTypes(method); AnalysisProfiler.Here();
+        SeedComparisonResults(method); AnalysisProfiler.Here();
+        SeedFloatLiterals(method); AnalysisProfiler.Here();
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.NumericConvert,
                 Operands: [LocalVariable destination, TypeAnalysisContext targetType, TypeAnalysisContext sourceType, var source] })
@@ -261,47 +259,62 @@ public static class LocalVariables
             }
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
-        MetadataResolver.ResolveConstructorCalls(method);
+        MetadataResolver.ResolveConstructorCalls(method); AnalysisProfiler.Here();
 
         // Everything else is mutually enabling and so runs to a fixpoint: a typed receiver lets an
         // ambiguous call resolve, a resolved call types its return value and arguments, a typed base
         // lets a field offset resolve, a field load types its result, and any of those can be the
-        // receiver/base of the next step. Every pass is monotonic - it only resolves an operand or
-        // fills a previously-unknown type - so the loop converges.
+        // receiver/base of the next step. Resolutions and ordinary inference are monotonic; the
+        // producer-authoritative scalar correction only increases a proven storage width.
         var changed = true;
         var loopCount = 0;
-
+        var savedPostponed = postponedHolder; var savedFinal = holderFinal;
+        postponedHolder = false; holderFinal = false; holderDepth++;
+        try
+        {
         while (changed)
         {
             if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
                 throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
 
             changed = false;
-            changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
-            changed |= MethodInfoTailRecovery.Run(method);
-            changed |= MetadataResolver.ResolveAmbiguousCalls(method);
-            changed |= MetadataResolver.ResolveVirtualCalls(method);
-            changed |= PropagateFromCallParameters(method);
-            changed |= ArrayRecovery.RecoverSplitAccesses(method);
-            changed |= ArrayRecovery.RecoverStructComponents(method);
-            changed |= CheckedUnboxRecovery.Run(method);
-            changed |= MetadataResolver.ResolveFieldOffsets(method);
-            changed |= StackFieldRecovery.Run(method);
-            changed |= StackFieldZeroRecovery.Run(method);
-            changed |= RgctxResolver.Run(method);
-            changed |= PropagateStaticFieldStorage(method);
-            changed |= TypeAddressedLocals(method);
-            changed |= PropagateTypesOnce(method);
+            changed |= MetadataResolver.ResolveCallsViaMethodInfo(method); AnalysisProfiler.Here();
+            changed |= MethodInfoTailRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveAmbiguousCalls(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveVirtualCalls(method); AnalysisProfiler.Here();
+            changed |= PropagateFromCallParameters(method); AnalysisProfiler.Here();
+            changed |= ArrayRecovery.RecoverSplitAccesses(method); AnalysisProfiler.Here();
+            changed |= ArrayRecovery.RecoverStructComponents(method); AnalysisProfiler.Here();
+            changed |= TypeTailRecovery.DerefWrappedReferences(method); AnalysisProfiler.Here();
+            changed |= CheckedUnboxRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveFieldOffsets(method); AnalysisProfiler.Here();
+            changed |= ScalarFieldLoadTypeRefinement.Run(method) > 0; AnalysisProfiler.Here();
+            changed |= StackFieldRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= StackFieldZeroRecovery.Run(method); AnalysisProfiler.Here();
+            changed |= RgctxResolver.Run(method); AnalysisProfiler.Here();
+            // (gap-dispatch r3) an isinst helper whose class came from the RGCTX: typed only now (KeyFunctionRecovery ran before)
+            changed |= KeyFunctionRecovery.RewriteLateIsInsts(method); AnalysisProfiler.Here();
+            changed |= PropagateStaticFieldStorage(method); AnalysisProfiler.Here();
+            changed |= TypeAddressedLocals(method); AnalysisProfiler.Here();
+            // (gap-typetail r5 / gap-rejects r10) a pointer choosing between frame structs of one type: ref T
+            changed |= StructAddressLocalRecovery.RunEarly(method) > 0; AnalysisProfiler.Here();
+            changed |= PropagateTypesOnce(method); AnalysisProfiler.Here();
             // Copies/phis can acquire their exact Il2CppClass type only during
             // this fixpoint. Preserve newly proven allocation metadata before
             // constructor passes; do not infer it from a widened result local.
-            changed |= NormalizePendingAllocations(method);
-            changed |= MetadataResolver.ResolveConstructorCalls(method);
+            changed |= NormalizePendingAllocations(method); AnalysisProfiler.Here();
+            changed |= MetadataResolver.ResolveConstructorCalls(method); AnalysisProfiler.Here();
             // Only after all ordinary metadata constraints settle, recover a
             // proven integral induction cycle used as a managed array index.
-            if (!changed) changed = ArrayIndexInductionRecovery.Run(method);
-            if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0;
+            if (!changed) changed = ArrayIndexInductionRecovery.Run(method); AnalysisProfiler.Here();
+            if (!changed) changed = BooleanConstantPhiRecovery.Run(method) > 0; AnalysisProfiler.Here();
+            if (!changed) changed = ArrayRecovery.RecoverStructComponents(method, soleFieldOfUntyped: true); AnalysisProfiler.Here();
+            // (gap-verify r10) locals whose holder struct waited for the other side of a whole memcpy (see WholeStructCopied):
+            // once nothing else changes, type them from their own uses
+            if (!changed && postponedHolder && !holderFinal) { holderFinal = true; changed = true; }
         }
+        }
+        finally { postponedHolder = savedPostponed; holderFinal = savedFinal; holderDepth--; }
     }
 
     // A type-metadata global load (Move local, typeof(T)) puts the runtime class pointer for T into
@@ -389,6 +402,31 @@ public static class LocalVariables
         }
     }
     
+    // (gap-dispatch r5) a local that ends up holding only string literals (a phi of two literal slot loads, split per path after
+    // SSA: `x = cond ? "pea" : "dia"`) stayed untyped - its null test then compared an object with an int (TitlePlayer.
+    // GetTitleMoviePath). An untyped local every definition of which is a string literal or a copy of a string is a string.
+    public static int TypeStringLiteralLocals(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return 0;
+        var stringType = method.AppContext.SystemTypes.SystemStringType;
+        var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable { Type: null })
+            .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+        var typed = 0;
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var (local, defs) in definitions)
+            {
+                if (local.Type != null || method.ParameterLocals.Contains(local)) continue;
+                if (!defs.All(d => d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, StringLiteral] }
+                        || d is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable { Type.FullName: "System.String" }] })) continue;
+                local.Type = stringType;
+                typed++; grew = true;
+            }
+        }
+        return typed;
+    }
+
     //Handles typing of locals for ref/out params. Returns whether anything new was typed
     public static bool TypeAddressedLocals(MethodAnalysisContext method)
     {
@@ -416,7 +454,7 @@ public static class LocalVariables
             if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
                 && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
                 && calledMethod.DeclaringType is { IsValueType: true } declaringType)
-                changed |= SetTypeIfUnknown(receiver, declaringType);
+                changed |= SetTypeIfUnknown(receiver, AddressedType(method, receiver, declaringType, null));
 
             var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
 
@@ -428,12 +466,109 @@ public static class LocalVariables
 
                 if (instruction.Operands[i] is AddressOf { Target: LocalVariable referenced }
                     && calledMethod.Parameters[parameterIndex].ParameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType })
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                {
+                    // (gap-calls r15) a local that also holds a whole struct (a pair parameter spilled whole into its frame slot) whose
+                    // first field is the referent: the ref is to that field (IlGenerator's ldflda), the local is the struct
+                    // (gap-verify r10) or copied into whole by a memcpy of the larger struct (see WholeStructCopied)
+                    changed |= SetTypeIfUnknown(referenced, AddressedType(method, referenced, referencedType, null));
+                }
             }
         }
 
         return changed;
     }
+
+    // (gap-calls r15) the struct type a local is given whole by a width-less move from a typed struct local (null if none, or several)
+    private static TypeAnalysisContext? WholeStructHeld(MethodAnalysisContext method, LocalVariable local)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Move, NativeReadSize: 0, NativeWriteSize: 0, Operands: [LocalVariable to, LocalVariable { Type: { IsValueType: true, IsEnumType: false } held }] }
+                && ReferenceEquals(to, local) && !TypeSizes.IsScalarValueType(held))
+            {
+                if (found != null && !ReferenceEquals(found, held)) return null;
+                found = held;
+            }
+        return found;
+    }
+
+    [System.ThreadStatic] private static bool postponedHolder, holderFinal;
+    [System.ThreadStatic] private static int holderDepth;
+
+    // (gap-calls r15 / gap-verify r10) the type an address use of `local` as a `referent` (a ref argument, a struct method's receiver)
+    // gives it: the whole struct it holds when that struct's offset-0 field is the referent, else the referent itself. null: not yet
+    // (inside the type fixpoint, a whole copy whose other side is still untyped - see WholeStructCopied)
+    private static TypeAnalysisContext? AddressedType(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext referent, System.Func<IOperand, LocalVariable?>? addressed)
+    {
+        if (local.Type != null) return referent;
+        if (WholeStructHeld(method, local) is { } held && FirstFieldIs(held, referent)) return held;
+        if (WholeStructCopied(method, local, referent, addressed, out var wait) is { } copied) return copied;
+        if (wait && holderDepth > 0 && !holderFinal) { postponedHolder = true; return null; }
+        return referent;
+    }
+
+    // (gap-verify r10) a local that a libc memcpy/memmove copies WHOLE from or to storage of a struct type U (n = sizeof(U) bytes,
+    // more than the referent's) whose offset-0 field is the referent: the local is a U, its address that field's address
+    // (SoftwareKeyboard.OpenInternal: memcpy(&arg, &_showKeyboardArg, 184), then Swkbd.MakePreset(&arg, ..) = ref arg.keyboardConfig;
+    // typed as the 136-byte KeyboardConfig, the copy into ShowKeyboard's by-value ShowKeyboardArg lost the 48 bytes after it).
+    // wait: such a copy whose other side is not typed yet. Copies naming two different U: none.
+    private static TypeAnalysisContext? WholeStructCopied(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext referent, System.Func<IOperand, LocalVariable?>? addressed, out bool wait)
+    {
+        wait = false;
+        var copies = NativeStructCopyRecovery.CopyAddresses();
+        if (copies.Count == 0) return null;
+        var referentSize = referent.IsValueType ? TypeSizes.UnboxedSize(referent, 8) : 8;
+        if (referentSize <= 0) return null;
+        bool Points(IOperand operand) => operand is AddressOf { Target: LocalVariable direct } ? ReferenceEquals(direct, local)
+            : addressed?.Invoke(operand) is { } indirect && ReferenceEquals(indirect, local);
+        TypeAnalysisContext? found = null;
+        var waiting = false;
+        foreach (var call in method.ControlFlowGraph!.Instructions)
+        {
+            if (call.OpCode is not (OpCode.Call or OpCode.CallVoid) || call.Operands.Count < 4
+                || call.Operands[0] is not Immediate target || !copies.Contains(target.UnsignedValue)) continue;
+            var first = call.OpCode == OpCode.Call ? 2 : 1;
+            if (call.Operands.Count < first + 3) continue;
+            IOperand other;
+            if (Points(call.Operands[first])) other = call.Operands[first + 1];
+            else if (Points(call.Operands[first + 1])) other = call.Operands[first];
+            else continue;
+            if (ConstantSize(method, call.Operands[first + 2]) is not { } size || size <= referentSize) continue;
+            var otherLocal = other is AddressOf { Target: LocalVariable direct } ? direct : addressed?.Invoke(other);
+            TypeAnalysisContext? type;
+            if (otherLocal != null) type = otherLocal.Type;
+            else if (other is LocalVariable { Type: null }) type = null;
+            else if (other is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: var byRef } }) type = byRef;
+            else if (other is LocalVariable { Type: PointerTypeAnalysisContext { ElementType: var pointee } }) type = pointee;
+            else return null;
+            if (type == null) { waiting = true; continue; }
+            if (!type.IsValueType || type.IsEnumType || TypeSizes.UnboxedSize(type, 8) != size || !FirstFieldIs(type, referent)) return null;
+            if (found != null && !TrivialConstructorRecovery.SameType(found, type)) return null;
+            found = type;
+        }
+        if (waiting) { wait = true; return null; }
+        return found;
+    }
+
+    // an immediate, or a local defined once as one
+    private static long? ConstantSize(MethodAnalysisContext method, IOperand operand)
+    {
+        if (operand is Immediate immediate) return immediate.Value;
+        if (operand is not LocalVariable local) return null;
+        long? value = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.Destination is LocalVariable defined && ReferenceEquals(defined, local))
+            {
+                if (value != null || instruction is not { OpCode: OpCode.Move, Operands: [_, Immediate constant] }) return null;
+                value = constant.Value;
+            }
+        return value;
+    }
+
+    private static bool FirstFieldIs(TypeAnalysisContext holder, TypeAnalysisContext referent)
+        => holder is not GenericInstanceTypeAnalysisContext && !holder.HasAnyGenericParameters() && !TrivialConstructorRecovery.SameType(holder, referent)
+           && holder.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).FirstOrDefault() is { Offset: 0 } head
+           && TrivialConstructorRecovery.SameType(head.FieldType, referent);
 
     // Fills in a local's type only when it is currently unknown, keeping propagation monotonic (a
     // type, once set, is never changed) so the fixpoint terminates. Returns whether it set anything.
@@ -454,6 +589,43 @@ public static class LocalVariables
         return true;
     }
 
+    // the one class whose handle every definition of the local is (typeof(C), directly or through phis / copies), or null
+    private static TypeAnalysisContext? ClassHandleOf(Graphs.ISILControlFlowGraph cfg, LocalVariable local, HashSet<LocalVariable> seen)
+    {
+        if (!seen.Add(local) || seen.Count > 16) return null;
+        TypeAnalysisContext? found = null;
+        var any = false;
+        foreach (var definition in cfg.Instructions)
+        {
+            if (!ReferenceEquals(definition.Destination, local)) continue;
+            any = true;
+            TypeAnalysisContext? here = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext klass] } => klass,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var represented } }] } => represented,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } => ClassHandleOf(cfg, copied, seen),
+                { OpCode: OpCode.Phi } => definition.Operands.Skip(1).All(o => o is LocalVariable) ? PhiHandle(cfg, definition, seen) : null,
+                _ => null
+            };
+            if (here == null || found != null && !ReferenceEquals(found, here) && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return any ? found : null;
+    }
+
+    private static TypeAnalysisContext? PhiHandle(Graphs.ISILControlFlowGraph cfg, Instruction phi, HashSet<LocalVariable> seen)
+    {
+        TypeAnalysisContext? found = null;
+        foreach (LocalVariable input in phi.Operands.Skip(1))
+        {
+            if (seen.Contains(input)) continue;   // a loop back to a value already being proven
+            var here = input.Type is RuntimeClassTypeAnalysisContext { RepresentedType: var represented } ? represented : ClassHandleOf(cfg, input, seen);
+            if (here == null || found != null && found.FullName != here.FullName) return null;
+            found = here;
+        }
+        return found;
+    }
+
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
         var staticFieldsOffset = RuntimeMetadataLayout.For(method).StaticFields;
@@ -470,7 +642,13 @@ public static class LocalVariables
             if (instruction.Operands[1] is not MemoryOperand { Index: null, Scale: 0 } memory || memory.Addend != staticFieldsOffset)
                 continue;
 
-            if (memory.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var owner } })
+            TypeAnalysisContext? owner = memory.Base is LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var typed } } ? typed : null;
+            // (gap-classmeta) a class pointer the class-init check left in a register shared with other values: a local (or a phi of
+            // locals) every definition of which is the handle of one class C, typed by its other lives (this, a stale argument) -
+            // still C's class, so [it + static_fields] is C's static storage (SecretBaseController.OnUpdate: GameController)
+            if (owner == null && memory.Base is LocalVariable untyped)
+                owner = ClassHandleOf(method.ControlFlowGraph!, untyped, new HashSet<LocalVariable>());
+            if (owner == null)
                 continue;
 
             destination.Type = new StaticFieldStorageTypeAnalysisContext(owner, owner.DeclaringAssembly);
@@ -484,6 +662,8 @@ public static class LocalVariables
     private static bool PropagateTypesOnce(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, LocalVariable>? copySources = null;
+        HashSet<LocalVariable>? livePhis = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -493,7 +673,15 @@ public static class LocalVariables
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction);
+                    // (gap-memory r18) a phi whose value nothing but other such phis reads (a register reused for unrelated values
+                    // across a loop: SceneBrowser.Open's X21 holds a bool flag in one loop and a SceneEntity / String in an inner
+                    // one) carries no value: its type is not pushed BACK into its inputs (that made the inner loop's SceneEntity an
+                    // Int32); forward typing and handle webs stay as they were
+                    livePhis ??= LivePhis(method);
+                    copySources ??= CopySources(method);
+                    changed |= PropagatePhi(instruction, copySources,
+                            backward: instruction.Operands[0] is not LocalVariable phiResult || livePhis.Contains(phiResult))
+                        || PropagateHandlePhiWeb(instruction, method);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateScalarIntegerArithmetic(instruction,method);
@@ -503,7 +691,8 @@ public static class LocalVariables
                     break;
                 case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
-                    changed |= PropagateBooleanResult(instruction, method) || PropagateIntegerResult(instruction, method);
+                    changed |= PropagateBooleanResult(instruction, method) || PropagateFloatNegate(instruction, method)
+                        || PropagateIntegerResult(instruction, method);
                     break;
             }
         }
@@ -522,12 +711,21 @@ public static class LocalVariables
         static bool Boolean(IOperand operand) => operand is LocalVariable { Type.FullName: "System.Boolean" };
         static bool BooleanConstant(IOperand operand) => operand is Immediate { Value: 0 or 1 };
 
+        // (gap-verify F3) ~flag is -1 / -2: an integer of the native width, not a bool
+        if (instruction is { OpCode: OpCode.Not, NativeBitwiseNot: true })
+            return Boolean(instruction.Operands[1]) && SetTypeIfUnknown(destination, instruction.NativeLogicalSize == 8
+                ? method.AppContext.SystemTypes.SystemInt64Type : method.AppContext.SystemTypes.SystemInt32Type);
         var isBoolean = instruction.OpCode == OpCode.Not && Boolean(instruction.Operands[1]);
         if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor && instruction.Operands.Count == 3)
             isBoolean = Boolean(instruction.Operands[1]) && (Boolean(instruction.Operands[2]) || BooleanConstant(instruction.Operands[2]))
                 || Boolean(instruction.Operands[2]) && BooleanConstant(instruction.Operands[1]);
         return isBoolean && SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemBooleanType);
     }
+
+    // (BDSP fork) -x of a float is that float (fneg s0, s0): an untyped negation became an object local (stores F into O)
+    private static bool PropagateFloatNegate(Instruction instruction, MethodAnalysisContext method)
+        => instruction is { OpCode: OpCode.Negate, Operands: [LocalVariable { Type: null } destination, var value] }
+           && FloatOperandType(value, method) is { } floatType && SetTypeIfUnknown(destination, floatType);
 
     // A local assigned a float/double literal (a lifted rodata constant load) is that float type
     private static void SeedFloatLiterals(MethodAnalysisContext method)
@@ -619,6 +817,9 @@ public static class LocalVariables
             "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                 or "System.Int32" or "System.UInt32" or "System.Char" => method.AppContext.SystemTypes.SystemInt32Type,
             "System.Int64" or "System.UInt64" => method.AppContext.SystemTypes.SystemInt64Type,
+            // (BDSP 2026-11-30) a bool in arithmetic is the 0/1 int32 it is on the stack and in the register: inlined
+            // `(flag ? 1 : 0) + (flag2 ? 1 : 0)` (FlagWork.BadgeCount) left its sums untyped -> object locals (graft verify)
+            "System.Boolean" => method.AppContext.SystemTypes.SystemInt32Type,
             _ => null,
         };
     }
@@ -692,6 +893,17 @@ public static class LocalVariables
             && move.NativeReadSize == TypeSizes.UnboxedSize(scalarType, pointerSize))
             return SetTypeIfUnknown(scalarDest, scalarType);
 
+        // (gap-verify r3) Move local, [byref S] reading all of a struct larger than 16 bytes at once: the whole S (a by-value argument
+        // copy assembled from the referent, ArgumentAggregateAssembly's `copy = [ref]` - NexPlugin's AsyncResultInt callbacks handed
+        // GetAsyncResult(*asyncResult) an untyped object local). No single field read is that wide; a field of the same size
+        // as the struct (a one-field wrapper) is excluded by the size floor
+        if (destination is LocalVariable { Type: null } wholeDest
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0,
+                Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } wholeType } } }
+            && !TypeSizes.IsScalarValueType(wholeType) && wholeType is not GenericInstanceTypeAnalysisContext && !wholeType.HasAnyGenericParameters()
+            && TypeSizes.UnboxedSize(wholeType, pointerSize) is > 16 and var wholeSize && move.NativeReadSize == wholeSize)
+            return SetTypeIfUnknown(wholeDest, wholeType);
+
         // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
         // (a struct byref accesses fields directly with no deref, so this only fires for class referents).
         if (destination is LocalVariable { Type: null } derefDest
@@ -701,7 +913,9 @@ public static class LocalVariables
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         if (destination is LocalVariable { Type: null } klassDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } baseType } }
-            && baseType is not (RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext)
+            && baseType is not (RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext
+                // (BDSP fork) an unmanaged pointer points at data, not an object header: *(byte*)p is no klass
+                or PointerTypeAnalysisContext)
             && !baseType.IsValueType)
             return SetTypeIfUnknown(klassDest, new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
 
@@ -710,7 +924,107 @@ public static class LocalVariables
 
     // A phi is a copy from each predecessor's value, so types flow both ways across it - mirroring
     // the bidirectional Move copies it decays into once SSA is destroyed.
-    internal static bool PropagatePhi(Instruction phi)
+    // (BDSP 2026-12-01) A runtime handle (typeof(T) / static fields) hoisted before a loop reaches its uses through a phi
+    // CYCLE (v144 = phi(klass, v112); v112 = phi(v144, v144)): no phi ever has all inputs typed. Type the whole web when
+    // every input from outside it is the same handle; an unknown or different outside input still blocks it.
+    private static bool PropagateHandlePhiWeb(Instruction phi, MethodAnalysisContext method)
+    {
+        if (phi.Operands[0] is not LocalVariable { Type: null } start
+            || !phi.Operands.Skip(1).Any(o => o is LocalVariable { Type: RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext })) return false;
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands[0] is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        var web = new HashSet<LocalVariable> { start }; var work = new Stack<LocalVariable>(); work.Push(start);
+        var outside = new List<IOperand>();
+        while (work.Count > 0)
+        {
+            if (!phis.TryGetValue(work.Pop(), out var definition)) return false;
+            foreach (var input in definition.Operands.Skip(1))
+            {
+                if (input is LocalVariable local && phis.ContainsKey(local) && local.Type == null)
+                { if (web.Add(local)) work.Push(local); }
+                else outside.Add(input);
+                if (web.Count > 32) return false;
+            }
+        }
+        if (outside.Count == 0 || outside.Any(o => o is not LocalVariable { Type: RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext })) return false;
+        var known = ((LocalVariable)outside[0]).Type!;
+        bool Same(TypeAnalysisContext? other) => (known, other) switch
+        {
+            (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.RepresentedType, b.RepresentedType),
+            (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.OwnerType, b.OwnerType),
+            _ => false
+        };
+        if (!outside.All(o => Same(((LocalVariable)o).Type))) return false;
+        foreach (var member in web) member.Type = known;
+        return true;
+    }
+
+    // phi results something other than a dead phi reads (a phi read by a live phi is live); a phi web read only by itself is dead
+    private static HashSet<LocalVariable> LivePhis(MethodAnalysisContext method)
+    {
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands.Count > 0 && i.Operands[0] is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Operands[0]).ToDictionary(g => g.Key, g => g.ToList());
+        static void Locals(IOperand? operand, List<LocalVariable> into)
+        {
+            switch (operand)
+            {
+                case LocalVariable l: into.Add(l); break;
+                case MemoryOperand m: Locals(m.Base, into); Locals(m.Index, into); break;
+                case FieldReference f: into.Add(f.Local); Locals(f.Parent, into); break;
+                case AddressOf a: Locals(a.Target, into); break;
+                case ArrayAccess a: into.Add(a.Array); Locals(a.Index, into); break;
+                case ArrayLength a: into.Add(a.Array); break;
+            }
+        }
+        var live = new HashSet<LocalVariable>();
+        var work = new Stack<LocalVariable>();
+        var read = new List<LocalVariable>();
+        // read by a real instruction (any operand but a plain destination)
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction.OpCode == OpCode.Phi) continue;
+            read.Clear();
+            for (var k = 0; k < instruction.Operands.Count; k++)
+            {
+                // (2026-12-04 gap-boot r2) an unresolved indirect call lists every argument register (X0-X7, V0-V7): only its
+                // target is known to be read. A register reused across a loop (BattleViewUISystem.Apply: X2 the BtlvPos counter
+                // for one virtual call, a BTL_POKEPARAM for the next) otherwise kept its loop-head phi live, which typed the
+                // counter BTL_POKEPARAM before the virtual call was resolved
+                if (instruction.OpCode == OpCode.IndirectCall && k > 0) continue;
+                var operand = instruction.Operands[k];
+                if (k == 0 && instruction.Destination != null && ReferenceEquals(operand, instruction.Destination)) continue;
+                Locals(operand, read);
+            }
+            foreach (var local in read)
+                if (phis.ContainsKey(local) && live.Add(local)) work.Push(local);
+        }
+        // a live phi's phi inputs are live
+        while (work.Count > 0)
+            foreach (var definition in phis[work.Pop()])
+                foreach (var input in definition.Operands.Skip(1).OfType<LocalVariable>())
+                    if (phis.ContainsKey(input) && live.Add(input)) work.Push(input);
+        // non-phi locals are not this function's business: everything that is not a phi counts as live
+        return new HashSet<LocalVariable>(method.ControlFlowGraph.Instructions.Where(i => i.Destination is LocalVariable)
+            .Select(i => (LocalVariable)i.Destination!).Where(l => !phis.ContainsKey(l)).Concat(live));
+    }
+
+    // (gap-calls r8) locals defined by a plain copy of another local (Move a, b), by their only definition
+    private static Dictionary<LocalVariable, LocalVariable> CopySources(MethodAnalysisContext method)
+    {
+        var sources = new Dictionary<LocalVariable, LocalVariable>();
+        var defined = new HashSet<LocalVariable>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable written) continue;
+            if (!defined.Add(written)) { sources.Remove(written); continue; }
+            if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && instruction.NativeReadSize == 0 && instruction.NativeWriteSize == 0)
+                sources[written] = source;
+        }
+        foreach (var twice in sources.Keys.Where(k => !defined.Contains(k)).ToList()) sources.Remove(twice);
+        return sources;
+    }
+
+    internal static bool PropagatePhi(Instruction phi, Dictionary<LocalVariable, LocalVariable>? copySources = null, bool backward = true)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -728,8 +1042,9 @@ public static class LocalVariables
             var known = inputs[0].Type;
             bool Same(TypeAnalysisContext? other) => (known, other) switch
             {
-                (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => ReferenceEquals(a.RepresentedType, b.RepresentedType),
-                (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => ReferenceEquals(a.OwnerType, b.OwnerType),
+                // (BDSP 2026-11-30) structurally: each RGCTX resolution instantiates its own Foo<T> context for the same type
+                (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.RepresentedType, b.RepresentedType),
+                (StaticFieldStorageTypeAnalysisContext a, StaticFieldStorageTypeAnalysisContext b) => TrivialConstructorRecovery.SameType(a.OwnerType, b.OwnerType),
                 (RuntimeMethodInfoAnalysisContext a, RuntimeMethodInfoAnalysisContext b) => ReferenceEquals(a.RepresentedMethod, b.RepresentedMethod),
                 (RuntimeFieldInfoAnalysisContext a, RuntimeFieldInfoAnalysisContext b) => ReferenceEquals(a.RepresentedField, b.RepresentedField),
                 _ => false
@@ -755,12 +1070,16 @@ public static class LocalVariables
             }
         }
 
-        // Backward: a typed phi result types each of its still-untyped inputs.
-        if (destination.Type != null)
+        // Backward: a typed phi result types each of its still-untyped inputs - (gap-calls r8) except an input that is a plain
+        // copy of an already typed local: the copy gives it that type (an allocation of one class merged with allocations of
+        // others: TitlePlayer.OnUpdate's iterators, Sequencer.Start(x) after the join - the phi's first type made every input that
+        // class, and the object's own field stores resolved against the wrong class)
+        if (destination.Type != null && backward)
         {
             for (var i = 1; i < phi.Operands.Count; i++)
             {
-                if (phi.Operands[i] is LocalVariable input)
+                if (phi.Operands[i] is LocalVariable input
+                    && !(copySources != null && copySources.TryGetValue(input, out var copied) && copied.Type != null))
                     changed |= SetTypeIfUnknown(input, destination.Type);
             }
         }
@@ -781,6 +1100,57 @@ public static class LocalVariables
                 && instruction.Operands[0] is LocalVariable pointer
                 && instruction.Operands[1] is AddressOf { Target: LocalVariable pointee })
                 addressesOf[pointer] = pointee;
+        }
+        // (gap-verify r10) the address plus 0 is the address (a frame region read as memory: `x0 = &region + 0` for a ref argument)
+        for (var grewAdd = addressesOf.Count > 0; grewAdd;)
+        {
+            grewAdd = false;
+            foreach (var instruction in method.ControlFlowGraph.Instructions)
+                if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable sum, LocalVariable based, Immediate { Value: 0 }] }
+                    && !addressesOf.ContainsKey(sum) && addressesOf.TryGetValue(based, out var basePointee))
+                { addressesOf[sum] = basePointee; grewAdd = true; }
+        }
+        // (gap-verify r3) a phi whose every input is the address of one and the same local carries that address too: several
+        // paths each build the same stack temporary and join at one constructor call (get_currentPeriodOfDayEx: five arms zero
+        // the ValueTuple`3 slot, set X0 = &slot and jump to the shared .ctor(X0, ..) - the slot stayed untyped, so object)
+        for (var grew = addressesOf.Count > 0; grew;)
+        {
+            grew = false;
+            foreach (var instruction in method.ControlFlowGraph.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.Phi, Operands: [LocalVariable joined, _, ..] } || addressesOf.ContainsKey(joined))
+                    continue;
+                LocalVariable? common = null;
+                for (var i = 1; i < instruction.Operands.Count; i++)
+                {
+                    if (instruction.Operands[i] is not LocalVariable input || !addressesOf.TryGetValue(input, out var pointee)
+                        || common != null && !ReferenceEquals(common, pointee))
+                    {
+                        common = null;
+                        break;
+                    }
+                    common = pointee;
+                }
+                if (common != null)
+                {
+                    addressesOf[joined] = common;
+                    grew = true;
+                }
+            }
+        }
+
+        // (gap-verify r3) a phi of the addresses of DIFFERENT locals (one `out bool` argument register filled with &a on one path
+        // and &b on another before the shared call: FieldPlayerEntity.ProcessSequence's JumpCalculator.Process(dt, out finished)):
+        // each of those locals is what the parameter refers to
+        var addressSets = new Dictionary<LocalVariable, List<LocalVariable>>();
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Phi, Operands: [LocalVariable joined, _, ..] } || addressesOf.ContainsKey(joined)) continue;
+            var pointees = new List<LocalVariable>();
+            for (var i = 1; i < instruction.Operands.Count && pointees != null; i++)
+                if (instruction.Operands[i] is LocalVariable input && addressesOf.TryGetValue(input, out var pointee)) pointees.Add(pointee);
+                else pointees = null;
+            if (pointees is { Count: > 1 }) addressSets[joined] = pointees.Distinct().ToList();
         }
 
         LocalVariable? Addressed(IOperand operand) => operand switch
@@ -832,7 +1202,8 @@ public static class LocalVariables
                 && Addressed(instruction.Operands[thisParamIndex]) is { } addressedReceiver
                 && calledMethod.DeclaringType is { IsValueType: true } valueType)
             {
-                changed |= SetTypeIfUnknown(addressedReceiver, valueType);
+                // (gap-calls r15) a local holding a whole struct whose first field is the receiver: the struct (see TypeAddressedLocals)
+                changed |= SetTypeIfUnknown(addressedReceiver, AddressedType(method, addressedReceiver, valueType, Addressed));
             }
 
             // Remaining arguments map positionally onto the callee's declared parameters.
@@ -851,7 +1222,23 @@ public static class LocalVariables
                 if (parameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType }
                     && Addressed(instruction.Operands[i]) is { } referenced)
                 {
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
+                    // (gap-calls r15) the whole struct the local holds, when the ref is to its first field (see TypeAddressedLocals)
+                    changed |= SetTypeIfUnknown(referenced, AddressedType(method, referenced, referencedType, Addressed));
+                    continue;
+                }
+                if (parameterType is ByRefTypeAnalysisContext { ElementType: { } setReferent }
+                    && instruction.Operands[i] is LocalVariable joinedAddress && addressSets.TryGetValue(joinedAddress, out var referencedSet))
+                {
+                    foreach (var each in referencedSet) changed |= SetTypeIfUnknown(each, setReferent);
+                    // (the joined address itself is still typed as the parameter below)
+                }
+
+                // (gap-calls r15) the address of a local handed to a T** / T* parameter (Adapter.GetRecvData(void** ppRecv) given
+                // &recvData): the local is a T* / T - it was typed from an unrelated use instead (BTL_CLIENT.SubProc_AI_SelectPokemon:
+                // BtlRule, and the pointer it receives read as the enum's value__)
+                if (parameterType is PointerTypeAnalysisContext { ElementType: { } pointee } && Addressed(instruction.Operands[i]) is { } pointed)
+                {
+                    changed |= SetTypeIfUnknown(pointed, pointee);
                     continue;
                 }
 

@@ -338,10 +338,23 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
         }
     }
 
-    protected internal void GetLockOrThrow()
+    protected internal void GetLockOrThrow([System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         var obtained = false;
-        PositionShiftLock.Enter(ref obtained);
+        if (LockProfiler.Enabled)
+        {
+            PositionShiftLock.TryEnter(ref obtained);
+            var name = "PositionShiftLock (spin) " + GetType().Name + "." + caller;
+            if (obtained) LockProfiler.Record(name, false, 0);
+            else
+            {
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                PositionShiftLock.Enter(ref obtained);
+                LockProfiler.Record(name, true, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+            }
+        }
+        else
+            PositionShiftLock.Enter(ref obtained);
 
         if (!obtained)
             throw new Exception("Failed to obtain lock");
@@ -352,10 +365,33 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
         PositionShiftLock.Exit();
     }
 
+    /// <summary>(BDSP 2026-12-02) Whether ReadNUint reads this reader's own stream (Il2CppBinary: when Reader is itself).</summary>
+    protected virtual bool NUintReadsOwnStream => true;
+
+    // (BDSP 2026-12-02) After the initial read, a pointer read straight from the in-memory buffer, without the position lock:
+    // the parallel method stage took that spin lock 14 million times (2 million waits). Same bytes, same endianness; only the
+    // stream position is left where it was (nothing reads relative to it once loading is done).
+    private bool TryReadNUintDirect(long offset, out ulong value)
+    {
+        value = 0;
+        if (!_hasFinishedInitialRead || _memoryStream == null || EnableReadableSizeInformation || !NUintReadsOwnStream
+            || !_memoryStream.TryGetBuffer(out var buffer)) return false;
+        var size = is32Bit ? 4 : 8;
+        if (offset < 0 || offset + size > buffer.Count) return false;
+        var bytes = buffer.AsSpan((int)offset, size);
+        value = is32Bit
+            ? IsBigEndian ? System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes) : System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes)
+            : IsBigEndian ? System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bytes) : System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+        return true;
+    }
+
     public ulong ReadNUintAtRawAddress(long offset)
     {
         if (offset > Length)
             throw new EndOfStreamException($"ReadNUintAtRawAddress: Offset 0x{offset:X} is beyond the end of the stream (length 0x{Length:X})");
+
+        if (TryReadNUintDirect(offset, out var direct))
+            return direct;
 
         GetLockOrThrow();
 
@@ -473,8 +509,90 @@ public abstract class ClassReadingBinaryReader(Stream input) : EndianAwareBinary
 
     public T ReadReadableHereNoLock<T>() where T : ReadableClass, new() => InternalReadReadableClass<T>();
 
+    // (BDSP 2026-12-02) After the initial read, a structure at an explicit offset is read through this thread's own read-only
+    // view of the in-memory buffer instead of under the position lock (NsoFile.ReadReadable: 18 M takes, 1.9 M waits, 80 s of
+    // waiting in one parallel method stage). The view reads the same bytes with the same width, endianness and metadata
+    // version and hands new structures to this reader's OnReadableCreated; only this reader's stream position is left alone.
+    private System.Threading.ThreadLocal<ViewReader>? _views;
+    private int _viewsUsable = -1;   // -1 unknown, 0 no, 1 yes
+
+    private bool ViewsUsable()
+    {
+        if (_viewsUsable < 0)
+        {
+            // only a reader whose primitive reads are this class's own over its own stream
+            var readPrimitive = GetType().GetMethod(nameof(ReadPrimitive), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+                null, [typeof(Type), typeof(bool)], null);
+            _viewsUsable = readPrimitive?.DeclaringType == typeof(ClassReadingBinaryReader) && NUintReadsOwnStream ? 1 : 0;
+        }
+        return _viewsUsable == 1;
+    }
+
+    private bool TryGetView(out ViewReader view)
+    {
+        view = null!;
+        if (!_hasFinishedInitialRead || EnableReadableSizeInformation || _memoryStream == null || !ViewsUsable()
+            || !_memoryStream.TryGetBuffer(out var buffer) || buffer.Offset != 0 || buffer.Count != _memoryStream.Length) return false;
+        var views = System.Threading.Volatile.Read(ref _views);
+        if (views == null)
+        {
+            var created = new System.Threading.ThreadLocal<ViewReader>();
+            views = System.Threading.Interlocked.CompareExchange(ref _views, created, null) ?? created;
+            if (!ReferenceEquals(views, created)) created.Dispose();
+        }
+        ViewReader? current;
+        try
+        {
+            current = views.Value;
+            if (current == null || !ReferenceEquals(current.Buffer, buffer.Array) || current.Length != buffer.Count)
+                views.Value = current = new ViewReader(this, buffer);
+        }
+        catch (ObjectDisposedException) { return false; }   // (gen-mem) ReleaseViews ran meanwhile: read under the lock instead
+        view = current;
+        return true;
+    }
+
+    // (gen-mem 2026-12-12) a thread's view sits in that thread's thread-local slot and points back to this reader and its whole
+    // buffer: undisposed, every pool thread that read through a view kept the reader (the decompressed NSO, the metadata and the
+    // LibCpp2IlContext behind them) alive after the run. Disposing the ThreadLocal empties the slot on every thread; a later read
+    // makes a new one.
+    public void ReleaseViews() => System.Threading.Interlocked.Exchange(ref _views, null)?.Dispose();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ReleaseViews();
+        base.Dispose(disposing);
+    }
+
+    internal void ReadableCreatedThroughView(ReadableClass instance) => OnReadableCreated(instance);
+
+    private sealed class ViewReader : ClassReadingBinaryReader
+    {
+        private readonly ClassReadingBinaryReader _owner;
+        public readonly byte[] Buffer;
+
+        public ViewReader(ClassReadingBinaryReader owner, ArraySegment<byte> buffer)
+            : base(new MemoryStream(buffer.Array!, 0, buffer.Count, false, false))
+        {
+            _owner = owner;
+            Buffer = buffer.Array!;
+            is32Bit = owner.is32Bit;
+            if (owner.IsBigEndian) SetBigEndian();
+            _hasFinishedInitialRead = true;
+        }
+
+        public override float MetadataVersion => _owner.MetadataVersion;
+        protected override void OnReadableCreated(ReadableClass instance) => _owner.ReadableCreatedThroughView(instance);
+    }
+
     public T ReadReadable<T>(long offset = -1) where T : ReadableClass, new()
     {
+        if (offset >= 0 && TryGetView(out var view))
+        {
+            view.Position = offset;
+            return view.ReadReadableHereNoLock<T>();
+        }
+
         GetLockOrThrow();
 
         if (offset >= 0)

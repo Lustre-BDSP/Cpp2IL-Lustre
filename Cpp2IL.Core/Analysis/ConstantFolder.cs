@@ -76,14 +76,20 @@ public static class ConstantFolder
         if(instruction.NativeFloatingPointSize!=0)return false;
         // Unary constant folds.
         if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
-            return ToConstant(instruction, instruction.Destination is LocalVariable { Type.FullName: "System.Boolean" }
-                ? (n.Value == 0 ? 1 : 0) : ~n.Value);
+            return ToConstant(instruction, instruction.Destination is LocalVariable { Type.FullName: "System.Boolean" } && !instruction.NativeBitwiseNot
+                ? (n.Value == 0 ? 1 : 0) : instruction is { NativeBitwiseNot: true, NativeLogicalSize: 4 } ? (int)~n.Value : ~n.Value);
         if (instruction is { OpCode: OpCode.Negate, Operands: [_, Immediate m] })
             return ToConstant(instruction,instruction.NativeArithmeticSize==4?unchecked((uint)-m.Value):unchecked(-m.Value));
 
         // metadata handles are by definition never null
         if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, TypeAnalysisContext, var against] }
             && Constant(against) == 0)
+            return ToConstant(instruction, instruction.OpCode == OpCode.CheckEqual ? 0 : 1);
+
+        // (BDSP fork) an interned string literal (ldstr) is never null either: IL2CPP's inlined
+        // covariant array store tests `value != null` before the element-class check
+        if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, NativeFloatingPointSize: 0, Operands: [_, var left, var right] }
+            && (left is StringLiteral && Constant(right) == 0 || right is StringLiteral && Constant(left) == 0))
             return ToConstant(instruction, instruction.OpCode == OpCode.CheckEqual ? 0 : 1);
 
         // Binary constant folds.

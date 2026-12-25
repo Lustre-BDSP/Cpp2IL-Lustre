@@ -77,8 +77,19 @@ public static class MetadataResolver
             .ToDictionary(group=>group.Key,group=>group.Value[0]);
         DominatorInfo? gotDominance=null;
 
-        ulong? ReadGot(ulong slot) => method.AppContext.Binary is ElfFile elf && elf.IsGlobalOffsetTableEntry(slot)
-            ? elf.ReadPointerAtVirtualAddress(slot) : null;
+        // An NSO (Switch) has no section table to name its GOT: there a slot counts when the pointer stored in it is exactly a
+        // metadata usage (or string literal) address - the usage match below is still required, so this proves nothing more
+        ulong? ReadGot(ulong slot)
+        {
+            var binary = method.AppContext.Binary;
+            if (binary is ElfFile elf)
+                return elf.IsGlobalOffsetTableEntry(slot) ? elf.ReadPointerAtVirtualAddress(slot) : null;
+            if (binary is not LibCpp2IL.NintendoSwitch.NsoFile || !binary.TryMapVirtualAddressToRaw(slot, out _))
+                return null;
+            var pointer = binary.ReadPointerAtVirtualAddress(slot);
+            return pointer != 0 && (libContext.GetAnyGlobalByAddress(pointer) != null || libContext.GetLiteralByAddress(pointer) != null)
+                ? pointer : null;
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -252,6 +263,39 @@ public static class MetadataResolver
     public static bool ResolveFieldOffsets(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, List<Instruction>>? definitions = null;
+        var handles = new Dictionary<LocalVariable, bool>();
+        // (gap-classmeta r6) a local every definition of which is a class's handle (typeof(C), through copies and phis) is that
+        // class, whatever type a use gave it: EvDataManager.NeckRotateHero's X0 holds EntityManager's class after its class-init
+        // check and is also the (never read) receiver of CalcNeckRotateAngle, so it was typed EvDataManager and
+        // [x0 + static_fields] read as the instance field at 0xB8 (_isInitFirstMap) - a class handle has no object fields
+        bool ClassHandle(LocalVariable local)
+        {
+            if (handles.TryGetValue(local, out var known)) return known;
+            definitions ??= method.ControlFlowGraph!.Instructions.Where(x => x.Destination is LocalVariable)
+                .GroupBy(x => (LocalVariable)x.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+            var seen = new HashSet<LocalVariable>();
+            var pending = new Stack<LocalVariable>();
+            pending.Push(local);
+            var result = true;
+            while (pending.Count > 0 && result)
+            {
+                var current = pending.Pop();
+                if (!seen.Add(current)) continue;
+                if (seen.Count > 32 || !definitions.TryGetValue(current, out var defs)) { result = false; break; }
+                foreach (var definition in defs)
+                {
+                    if (definition is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext] }
+                        || definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type: RuntimeClassTypeAnalysisContext }] }) continue;
+                    if (definition is { OpCode: OpCode.Move, NativeReadSize: 0, Operands: [_, LocalVariable copied] }) { pending.Push(copied); continue; }
+                    if (definition.OpCode == OpCode.Phi && definition.Operands.Skip(1).All(o => o is LocalVariable))
+                    { foreach (var input in definition.Operands.Skip(1)) pending.Push((LocalVariable)input); continue; }
+                    result = false; break;
+                }
+            }
+            handles[local] = result;
+            return result;
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -271,12 +315,24 @@ public static class MetadataResolver
 
                 // check if static field access
                 var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
-                var owner = staticOwner ?? (local.Type is ByRefTypeAnalysisContext byref ? byref.ElementType : local.Type);
+                // (BDSP) a pointer to a struct (unsafe CoreDataBlockA* p; p->exp) resolves like a byref: ldfld takes T*
+                var owner = staticOwner ?? (local.Type is ByRefTypeAnalysisContext byref ? byref.ElementType
+                    : local.Type is PointerTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } pointee }
+                        && !TypeSizes.IsScalarValueType(pointee) ? pointee : local.Type);
                 // A checked-unbox scalar root dereferences the boxed value,
                 // not its private runtime backing field. Ordinary ref/out
                 // parameters retain their existing field/type inference path.
                 if (local.Type is CheckedUnboxRecovery.UnboxedReference && TypeSizes.IsScalarValueType(owner)) continue;
                 var nativeWidth=i==0 ? instruction.NativeWriteSize : i==1 ? instruction.NativeReadSize : 0;
+                if (staticOwner == null && local.Type is { IsValueType: false } and not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                        or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext) && !local.IsThis
+                    && !method.ParameterLocals.Contains(local) && ClassHandle(local)) continue;
+                // (BDSP fork) the full width at offset 0 through a ref is the whole referent (ldobj), not its first field
+                // (also a small struct of several fields read whole: `ldr w0, [x8]` of a Color32 through a select of two static
+                // field addresses, BoxItem.SetSearch)
+                if (staticOwner == null && local.Type is ByRefTypeAnalysisContext && memory.Addend == 0 && nativeWidth > 0
+                    && owner.IsValueType && !owner.IsEnumType && !TypeSizes.IsScalarValueType(owner) && TypeSizes.UnboxedSize(owner, 8) == nativeWidth
+                    && (nativeWidth > 16 || owner.Fields.Count(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0) > 1)) continue;
                 if (staticOwner == null && owner is GenericParameterTypeAnalysisContext parameter)
                 {
                     if (instruction.OpCode == OpCode.Move
@@ -287,10 +343,61 @@ public static class MetadataResolver
                     }
                     continue;
                 }
+                // (gap-memory r22) through a heap reference / ref / pointer the bytes are in MEMORY: a closed generic struct field is
+                // laid out even when all-float (TaskRadialBlurControl._center, a FromToPair<Vector2>: [this + 0x7C] = _center.from.y)
                 if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null
-                    && NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method) is { } nested)
+                    // (gap-battleui r3) or a struct in a FRAME slot (its bytes are memory too: TaskFeedBackEffectControl..ctor reads
+                    // a FromToPair<float> built on the stack back as `ldp w9, w8, [sp, #..]` = .from / .to)
+                    && (local.Type is { IsValueType: false } || local.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal)
+                        ? NestedFieldAccess.FindInMemory(owner,local,memory.Addend,nativeWidth,method)
+                        : NestedFieldAccess.Find(owner,local,memory.Addend,nativeWidth,method)) is { } nested)
                 {
                     instruction.SetOperand(i,nested);changed=true;continue;
+                }
+                // (gap-typetail r5) a typed narrower value with padding after it
+                if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null && instruction.Operands.Count==2
+                    && TypeTailRecovery.PaddedLeaf(owner,local,memory.Addend,nativeWidth,instruction.Operands[1-i],method) is { } padded)
+                {
+                    instruction.SetOperand(i,padded);changed=true;continue;
+                }
+                // (gap-memory r21) a STORE of a scalar zero-extended to the access width (the X1 half of a pair argument: a
+                // TOPMENU_WORK's selectType + 4 padding bytes, its lane read then widened to ulong - PlayerWork.set_topMenu): the
+                // narrow value before the widening, at the padded leaf
+                // (heap objects only: a frame struct's pair halves are rebuilt whole by the pair rules later - AnimationLayer.OnUpdate)
+                if(i==0 && instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner==null && instruction.Operands.Count==2
+                    && !owner.IsValueType && local.Type is { IsValueType: false } && instruction.Operands[1] is LocalVariable widened)
+                {
+                    definitions ??= method.ControlFlowGraph!.Instructions.Where(x => x.Destination is LocalVariable)
+                        .GroupBy(x => (LocalVariable)x.Destination!).ToDictionary(g => g.Key, g => g.ToList());
+                    // not when the value is a lane of a struct local W that is itself stored into the same object (the other half
+                    // of a whole copy `O.F = W` the pair rules rebuild: AnimationLayer.Initialzie's _animationMixer)
+                    if(TypeTailRecovery.UnwidenedValue(widened,definitions) is { } narrowValue
+                        && !(definitions.GetValueOrDefault(narrowValue) is [{ OpCode: OpCode.Move, Operands: [_, FieldReference laneRead] }]
+                            && RootLocal(laneRead) is { } laneOwner && method.ControlFlowGraph!.Instructions.Any(x => x.OpCode==OpCode.Move && x.Operands.Count==2
+                                && ReferenceEquals(x.Operands[1], laneOwner) && (x.Operands[0] is MemoryOperand { Base: LocalVariable sb } && ReferenceEquals(sb, local)
+                                    || x.Operands[0] is FieldReference sf && ReferenceEquals(RootLocal(sf), local))))
+                        && TypeTailRecovery.PaddedLeaf(owner,local,memory.Addend,nativeWidth,narrowValue,method,storageMatch:true) is { } paddedStore)
+                    {
+                        instruction.SetOperands(paddedStore,narrowValue);instruction.NativeWriteSize=0;changed=true;continue;
+                    }
+                }
+                // (gap-classmeta) a static field of a generic instance (shared generic code: the class came from the RGCTX);
+                // the metadata offsets of a generic definition are all 0, so the instantiation's static storage is recomputed
+                if (staticOwner is GenericInstanceTypeAnalysisContext genericStatic && GenericStaticFieldLayout.Fields(genericStatic) != null)
+                {
+                    if (GenericStaticFieldLayout.FindAtOffset(genericStatic, memory.Addend, nativeWidth) is { } genericStaticField)
+                    {
+                        instruction.SetOperand(i, new FieldReference(genericStaticField, local, (int)memory.Addend));
+                        changed = true;
+                    }
+                    continue;
+                }
+                // (BDSP 2026-12-01) a narrower access INSIDE a static struct field (tempPoketore_count.count = 0 is a 4-byte
+                // store at static_fields+4): the inner field under a static parent (ldsflda), not the whole struct
+                if(instruction.OpCode==OpCode.Move && nativeWidth>0 && staticOwner!=null && staticOwner.GenericParameters.Count==0
+                    && StaticStructInterior(staticOwner,local,memory.Addend,nativeWidth,method) is { } interior)
+                {
+                    instruction.SetOperand(i,interior);changed=true;continue;
                 }
                 var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 
@@ -298,7 +405,8 @@ public static class MetadataResolver
                 // Do not fall back to the legacy reference-object header/zero
                 // metadata offsets for padding, split stores or partial reads.
                 if(staticOwner==null && owner.IsValueType && genericOwner!=null
-                    && (!owner.HasAnyGenericParameters() || SharedGenericReturnLayout.FieldsFor(method,owner)!=null))continue;
+                    && (!owner.HasAnyGenericParameters() || SharedGenericReturnLayout.FieldsFor(method,owner)!=null
+                        || SharedGenericReceiverLayout.FieldsFor(method,owner)!=null))continue;
 
                 if (staticOwner == null && GenericInstanceFieldLayout.FindInheritedFieldAtOffset(owner, memory.Addend, nativeWidth) is { } inherited)
                 {
@@ -330,9 +438,25 @@ public static class MetadataResolver
                         field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
                             && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
                             && f.BackingData?.FieldOffset == memory.Addend);
+                    // (gap-dispatch) an explicit-layout union (FloatBits: float fp, int bits, uint ubits all at 0): the field whose
+                    // storage class matches the native register the value moves through - FP (V*) for float/double, general
+                    // (X*/W*) or an immediate for integral - of the access's exact width
+                    if (field != null && staticOwner == null && nativeWidth > 0 && instruction.OpCode == OpCode.Move && instruction.Operands.Count == 2
+                        && UnionFieldByRegisterClass(field, memory.Addend, nativeWidth, instruction.Operands[1 - i]) is { } unionField)
+                        field = unionField;
                 }
 
                 if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+                    continue;
+
+                // (gap-typetail) an access WIDER than the field at its start that also covers another field is a packed
+                // multi-field value (str w9, [x8] of 0x505 over two byte fields; ldr x9 of typeA+typeB): `field = v` would drop
+                // the rest. Field + padding (a struct copy's 8-byte piece over an int and its padding) still resolves.
+                if (genericOwner == null && staticOwner == null && nativeWidth > 0
+                    && (field.FieldType.IsValueType ? (field.FieldType.IsEnumType || TypeSizes.IsScalarValueType(field.FieldType)
+                        ? TypeSizes.UnboxedSize(field.FieldType.IsEnumType ? field.FieldType.EnumUnderlyingType ?? field.FieldType : field.FieldType, 8)
+                        : TypeSizes.UnboxedSize(field.FieldType, 8)) : 8) is var resolvedSize and > 0
+                    && ConstantStoreLaneRecovery.WiderThanFieldOverlapsAnother(owner, memory.Addend, nativeWidth, resolvedSize))
                     continue;
 
                 // make sure we have a full GIT for field access. open type is bad.
@@ -344,7 +468,42 @@ public static class MetadataResolver
             }
         }
 
+        // (BDSP fork) the address of a static field: static_fields + offset taken as a value (ldsflda), e.g. the receiver of a
+        // struct method on a static struct (GameController.analogStickR.Equals(..) in GMSInput.get_Analog): the storage load
+        // stayed an unmanaged read of the class's static_fields because its only use was this add
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: StaticFieldStorageTypeAnalysisContext { OwnerType: var staticType } } storage, Immediate { Value: >= 0 and <= int.MaxValue } offset] }
+                || staticType.GenericParameters.Count > 0) continue;
+            var fields = staticType is GenericInstanceTypeAnalysisContext genericStatic
+                ? GenericStaticFieldLayout.FindAtOffset(genericStatic, offset.Value, 0) is { } genericField ? [genericField] : []
+                : staticType.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+                && f.BackingData?.FieldOffset == offset.Value).ToArray();
+            if (fields.Length != 1) continue;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(destination, new AddressOf(new FieldReference(fields[0], storage, (int)offset.Value)));
+            destination.Type = new ByRefTypeAnalysisContext(fields[0].FieldType);
+            changed = true;
+        }
+
         return changed;
+    }
+
+    internal static FieldReference? StaticStructInterior(TypeAnalysisContext owner, LocalVariable storage, long offset, int width, MethodAnalysisContext method)
+    {
+        var containing = owner.Fields.Where(f => f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.BackingData != null
+            && f.FieldType.IsValueType && !f.FieldType.IsEnumType && !TypeSizes.IsScalarValueType(f.FieldType)
+            && !f.FieldType.HasAnyGenericParameters()
+            // (gap-classmeta) a closed generic struct (static Nullable<DateTime>: .hasValue at +8) by its recomputed layout
+            && (f.FieldType is not GenericInstanceTypeAnalysisContext || ClosedGenericValueLayout.Fields(f.FieldType, 8) != null)
+            && f.BackingData.FieldOffset <= offset && offset + width <= f.BackingData.FieldOffset + TypeSizes.UnboxedSize(f.FieldType, 8)).ToArray();
+        if (containing is not [var outer] || TypeSizes.UnboxedSize(outer.FieldType, 8) == width) return null;
+        var start = (long)outer.BackingData!.FieldOffset;
+        if (NestedFieldAccess.Find(outer.FieldType, storage, offset - start, width, method) is not { } inner) return null;
+        var top = inner;
+        while (top.Parent != null) top = top.Parent;
+        top.Parent = new FieldReference(outer, storage, (int)start);
+        return inner;
     }
 
     internal static void RewriteNamedExceptionCall(MethodAnalysisContext method, Instruction call,
@@ -425,13 +584,39 @@ public static class MetadataResolver
 
             // Duplicated/Shared method bodies are resolved later in ResolveCallsViaMethodInfo/ResolveAmbiguousCalls.
             if (targetMethods is not [{ } singleTargetMethod])
+            {
+                if (SoleConcreteInstance(targetMethods) is not { } sole)
+                    continue;
+                singleTargetMethod = sole;
+            }
+
+            // (BDSP fork) an unbindable core-library throw helper (System.ThrowHelper) is the throw it performs
+            if (ManagedThrowHelperRecovery.ThrownBy(singleTargetMethod) is { } helperThrown)
+            {
+                RewriteNamedExceptionCall(method, callInstruction, helperThrown, true);
                 continue;
+            }
 
             callInstruction.SetOperand(0, singleTargetMethod);
-            singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
+            singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod, method);
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
+    }
+
+    // (BDSP fork) A generic method definition has no code of its own: LibCpp2IL gives it the pointer of the first instance the
+    // generic method table lists (Il2CppBinary.GetMethodPointer via _genericMethodDictionary), so that address holds the open
+    // definition next to the real instance(s). When the only other candidates are that instance's own open definition, the one
+    // concrete instance IS the code there (SetSpeed<AnimationClipPlayable>, Nullable<HONEY_DATA>..ctor). Two or more concrete
+    // instances (folded or shared code) stay ambiguous for the MethodInfo / receiver passes.
+    internal static MethodAnalysisContext? SoleConcreteInstance(List<MethodAnalysisContext> candidates)
+    {
+        if (candidates.OfType<ConcreteGenericMethodAnalysisContext>().ToList() is not [{ IsPartialInstantiation: false } concrete])
+            return null;
+        foreach (var candidate in candidates)
+            if (!ReferenceEquals(candidate, concrete) && !ReferenceEquals(candidate, concrete.BaseMethodContext))
+                return null;
+        return concrete;
     }
 
     /// <summary>
@@ -466,7 +651,7 @@ public static class MetadataResolver
             {
                 var preferred = PreferredOf(candidates);
                 instruction.SetOperand(0, preferred);
-                preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred);
+                preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred, method);
                 changed = true;
                 continue;
             }
@@ -497,7 +682,7 @@ public static class MetadataResolver
                 continue;
 
             instruction.SetOperand(0, match);
-            match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match);
+            match.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, match, method);
             changed = true;
         }
 
@@ -599,7 +784,7 @@ public static class MetadataResolver
                 continue;
 
             instruction.SetOperand(0, constructor);
-            constructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, constructor);
+            constructor.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, constructor, method);
             changed = true;
         }
 
@@ -658,6 +843,7 @@ public static class MetadataResolver
     public static bool ResolveCallsViaMethodInfo(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext>? merged = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -693,7 +879,15 @@ public static class MetadataResolver
                 continue;
             }
 
-            if (GetMethodInfoArgument(instruction) is not { RepresentedMethod: { } representedMethod })
+            var methodInfoArgument = GetMethodInfoArgument(instruction) is { RepresentedMethod: not null } direct ? direct
+                : GetMergedMethodInfoArgument(instruction, merged ??= MergedMethodInfos(method));
+            // (gap-calls r5) the caller's own MethodInfo left in a later argument register (Sequencer.OnDestroy's in X1) is no
+            // callee identity for an unmapped target: the one before it (methodof(SingletonMonoBehaviour<Sequencer>.get_isQuit)
+            // in X0) may be
+            if (methodInfoArgument?.RepresentedMethod is { } own && ReferenceEquals(own, method)
+                && !method.AppContext.MethodsByAddress.ContainsKey(target.UnsignedValue))
+                methodInfoArgument = GetMethodInfoArgument(instruction, skip: method) ?? methodInfoArgument;
+            if (methodInfoArgument is not { RepresentedMethod: { } representedMethod })
                 //No MethodInfo to work with
                 continue;
 
@@ -703,7 +897,8 @@ public static class MetadataResolver
                 // not a native callee identity. Require this metadata method's
                 // own actual native entry (or its architecture-proven unboxed
                 // entry); never turn an unknown runtime helper into a ctor.
-                if (!UnmappedNativeEntryMatches(representedMethod,target.UnsignedValue))
+                if (!UnmappedNativeEntryMatches(representedMethod,target.UnsignedValue)
+                    && !SharedGenericEntryProof.Matches(representedMethod, target.UnsignedValue))
                     continue;
                 // However, make sure it isn't our OWN hidden MethodInfo arg, because that would turn all unknown calls into recursion
                 if (ReferenceEquals(representedMethod, method))
@@ -720,7 +915,7 @@ public static class MetadataResolver
                     continue;
 
                 instruction.SetOperand(0, representedMethod);
-                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
+                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod, method);
                 changed = true;
                 continue;
             }
@@ -730,11 +925,20 @@ public static class MetadataResolver
 
             //Try to actually match on the method name so we don't just replace a call with something else.
             var representedBase = BaseMethodOf(representedMethod);
+            // (gap-dispatch r3b) shared generic code passes its own MethodInfo along in a later register (x3 behind the callee's
+            // x1): when that is no candidate, the callee's MethodInfo before it may be
+            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase))
+                && ReferenceEquals(representedMethod, method)
+                && GetMethodInfoArgument(instruction, skip: method) is { RepresentedMethod: { } earlier })
+            {
+                representedMethod = earlier;
+                representedBase = BaseMethodOf(earlier);
+            }
             if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase)))
                 continue;
 
             instruction.SetOperand(0, representedMethod);
-            representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
+            representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod, method);
             changed = true;
         }
 
@@ -867,8 +1071,17 @@ public static class MetadataResolver
                 continue;
 
             var slot = (int)(offset / invokeDataSize);
+            // (gap-dispatch r3) the class of a value of a generic parameter T (shared code: obj->klass of a T): its vtable starts
+            // with its class constraint's (every T derives from it), so a slot inside that class's vtable is that class's method
+            // - called virtually, it runs T's override
+            if (receiverType is GenericParameterTypeAnalysisContext genericReceiver)
+            {
+                if (genericReceiver.ConstraintTypes.Where(c => !c.IsInterface && c is not GenericParameterTypeAnalysisContext && !c.IsValueType)
+                        .ToList() is not [var constraintClass]) continue;
+                receiverType = constraintClass;
+            }
             var implementation = receiverType is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext
-                ? pointerSize == 8 && layout.VTable == 0x128
+                ? pointerSize == 8 && layout.IsVerified64
                     ? ResolveArrayObjectSlot(method.AppContext, receiverType, slot) : null
                 : ResolveVTableSlot(method.AppContext, receiverType, slot);
             if (implementation is not { } resolved)
@@ -876,8 +1089,20 @@ public static class MetadataResolver
             if (resolved.IsStatic)
                 continue;
 
+            // (gap-eh round 5) float lanes an earlier virtual call returned an HFA (or float) in: read from its result
+            // (c = img.color; c.a = x; img.color = c), proven per slot on the native code
+            if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null) && instruction.Operands.Count == 18)
+            {
+                var snapshot = instruction.Operands.ToList();
+                LateHfaReturnRecovery.DefineRawCallLanes(method, instruction, HfaLaneCount(resolved),
+                    lane => !LaneWrittenSinceLastCall(method, instruction, snapshot[2 + 8 + lane]));
+            }
+
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
             var tail = instruction.OpCode == OpCode.IndirectJump;
+            // (gap-rejects r10) the lifted argument slots, still in place though copies may have renamed them (checked before the
+            // opcode changes, which drops the snapshot)
+            var physicalLayout = instruction.HasArm64IndirectArgumentSnapshot;
             var resolver = resolved.AppContext.InstructionSet.CallingConventionResolver;
             LocalVariable? tailResult = null;
             if (tail)
@@ -886,9 +1111,11 @@ public static class MetadataResolver
                 // not a managed result definition. Never reuse it as the result.
                 if (!method.IsVoid && (resolved.IsVoid || !TrivialConstructorRecovery.SameType(method.ReturnType, resolved.ReturnType))
                     || resolver == null
-                    || resolver.ResolveForManaged(resolved).Any(o=>o is StackOffset)
-                    || resolved.Parameters.Any(p=>Arm64HfaLayout.Fields(p.ParameterType)!=null))
+                    || resolver.ResolveForManaged(resolved).Any(o=>o is StackOffset))
                     continue; // These ABI shapes require separate proven recovery.
+                // (BDSP gap-eh round 4) an HFA parameter (Graphic.set_color(Color) tail call: Color in s0..s3) is assembled by
+                // RemapRawArguments into a typed temp; when it cannot, the tail branch stays as it was
+                var originalOperands = instruction.Operands.ToList();
                 var operands = new List<IOperand>{resolved};
                 if (!resolved.IsVoid)
                 {
@@ -900,14 +1127,65 @@ public static class MetadataResolver
                 operands.AddRange(instruction.Operands.Skip(2));
                 instruction.SetOperands(operands);
                 instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
+                if (resolved.Parameters.Any(p=>Arm64HfaLayout.Fields(p.ParameterType)!=null))
+                {
+                    // every float lane the parameters take must hold a value written after the last call before this branch
+                    // (a call clobbers V0..V7: an HFA returned by an earlier virtual call is not modelled in its lanes, so the
+                    // lane operand would name a stale earlier value - StaffrollRow.SetSpriteAlpha: get_color() then set_color)
+                    if (!HfaLanesFresh(method, instruction, resolved, originalOperands))
+                    {
+                        instruction.OpCode = OpCode.IndirectJump;
+                        instruction.SetOperands(originalOperands);
+                        if (tailResult != null) method.Locals.Remove(tailResult);
+                        continue;
+                    }
+                    // the remap only reads the native register layout (X0..X7, V0..V7 by name): it must be there before and
+                    // gone after (a late resolution sees renamed registers and would leave the lanes unassembled)
+                    var raw = resolver.HasRawArgumentLayout(instruction, method.AppContext);
+                    if (raw) resolver.RemapRawArguments(instruction, resolved, method);
+                    if (!raw || resolver.HasRawArgumentLayout(instruction, method.AppContext))
+                    {
+                        instruction.OpCode = OpCode.IndirectJump;
+                        instruction.SetOperands(originalOperands);
+                        if (tailResult != null) method.Locals.Remove(tailResult);
+                        continue;
+                    }
+                }
             }
             else
             {
+                // (BDSP gap-classmeta) the same lane proof for an ordinary virtual call with HFA parameters: without it
+                // `c = img.color; c.a = x; img.color = c` built the Color from lanes written before get_color (FieldWazaCutIn
+                // .<Play>b__36_0, NoteIcon.Create, ... set (0,0,0,a))
+                if (resolved.Parameters.Any(p => Arm64HfaLayout.Fields(p.ParameterType) != null)
+                    && !HfaLanesFresh(method, instruction, resolved, instruction.Operands.ToList())) continue;
+                // (gap-calls r10) a target returning a large struct through X8: the result is the stack slot X8 held (recorded
+                // before SSA), not X0 - TaskPostEffectCotrol.OnUpdate(frame, raito, ref p) returns its PfxParam into sp+0xb0. The
+                // slot's address is taken, so it is one local; X0's lifted result must be unused. Otherwise left unresolved
+                if (resolver != null && resolver.ReturnsViaHiddenBuffer(resolved))
+                {
+                    if (HiddenBufferLocal(method, instruction) is not { } bufferLocal
+                        || instruction.Operands[1] is LocalVariable unusedResult
+                            && method.ControlFlowGraph!.Instructions.Any(i => !ReferenceEquals(i, instruction) && i.Operands.Any(o => Mentions(o, unusedResult))))
+                        continue;
+                    instruction.OpCode = OpCode.Call;
+                    instruction.SetOperand(0, resolved);
+                    instruction.SetOperand(1, bufferLocal);
+                    instruction.NativeReturnStorageSize = (int)((Arm64CallingConventionResolver)resolver).ReturnStorageSize(resolved);
+                }
+                else
+                {
+                // (gap-calls r15) a float/double result comes back in V0, not X0: the V0 version the raw snapshot carried in (operand
+                // 10: pointer, result, X0..X7, V0..V7) is, after the call, the call's result (BUIHpSlider.<PlayDamage>b__20_2:
+                // _hpSlider.value converted by fcvtzs s0 read the pre-call V0, never assigned - SetHpBar(0, max))
+                var preCallV0 = PreCallV0(instruction, resolved);
                 instruction.OpCode = OpCode.Call; // same layout as IndirectCall
                 instruction.SetOperand(0, resolved);
+                if (preCallV0 != null) RebindFloatResult(method, instruction, preCallV0);
+                }
             }
 
-            resolver?.RemapRawArguments(instruction, resolved);
+            resolver?.RemapRawArguments(instruction, resolved, method, physicalLayout: physicalLayout && !tail);
             instruction.NativeVirtualDispatch = true;
 
             // the MethodInfo field is also the same method, name it, for cleanliness and so it can
@@ -941,6 +1219,224 @@ public static class MetadataResolver
         };
     }
 
+    // (gap-calls r15) uses of `preCall` (V0 before an indirect call resolved to a float-returning method) that the call dominates -
+    // after it in its block, in blocks it dominates, and phi inputs on edges from those - read the call's result. Only when the
+    // lifted X0 result is unused (nothing read the call as returning an integer)
+    // (gap-verify r5) only the reads the call reaches before ANOTHER call: a native call clobbers V0 again, so a V0 read past a later
+    // call is that call's result (DOTweenModuleUI <DOPreferredSize>b__0: `new Vector2(t.preferredWidth, t.preferredHeight)` - two
+    // vtable getters; rebinding every dominated read to the first made both components preferredWidth). The later call's own raw
+    // V0 slot (operand 10) is reached: it holds this call's result, and the later call rebinds from it in turn
+    internal static void RebindFloatResult(MethodAnalysisContext method, Instruction call, LocalVariable preCall)
+    {
+        if (method.ControlFlowGraph is not { } cfg || method.DominatorInfo is not { } dominators || call.Operands[1] is not LocalVariable result) return;
+        if (!OnlyCallArguments(cfg, call, result)) return;
+        var callBlock = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+        if (callBlock == null) return;
+        bool After(Block b) => !ReferenceEquals(b, callBlock) && dominators.Dominates(callBlock, b);
+        static bool Clobbers(Instruction i) => i.IsCall || i.OpCode == OpCode.IndirectCall;
+        // the call-free region after the call: instructions reached without passing another call (that call itself included),
+        // and the blocks whose end is reached so (their phi edges)
+        var reached = new HashSet<Instruction>(ReferenceEqualityComparer.Instance);
+        var beyond = new HashSet<Instruction>(ReferenceEqualityComparer.Instance);
+        var openEnds = new HashSet<Block>();
+        var work = new Stack<(Block Block, int Start, bool Crossed)>();
+        var seen = new HashSet<(Block, bool)>();
+        work.Push((callBlock, callBlock.Instructions.IndexOf(call) + 1, false));
+        while (work.Count > 0)
+        {
+            var (block, startAt, crossed) = work.Pop();
+            var again = false;
+            for (var k = startAt; k < block.Instructions.Count; k++)
+            {
+                var i = block.Instructions[k];
+                // round a loop back to the call itself: what follows is this call's region again, walked from the start
+                if (ReferenceEquals(i, call)) { again = true; break; }
+                (crossed ? beyond : reached).Add(i);
+                if (Clobbers(i)) crossed = true;
+            }
+            if (again) continue;
+            if (!crossed) openEnds.Add(block);
+            foreach (var successor in block.Successors)
+                if (seen.Add((successor, crossed))) work.Push((successor, 0, crossed));
+        }
+        bool Inside(Instruction i) => reached.Contains(i) && !beyond.Contains(i);
+        var uses = new List<(Instruction, int)>();
+        for (var k = callBlock.Instructions.IndexOf(call) + 1; k < callBlock.Instructions.Count; k++)
+        {
+            var i = callBlock.Instructions[k];
+            if (!Inside(i)) continue;
+            for (var n = 0; n < i.Operands.Count; n++)
+                if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
+        }
+        foreach (var block in cfg.Blocks)
+        foreach (var i in block.Instructions)
+        {
+            if (i.OpCode == OpCode.Phi)
+            {
+                for (var n = 1; n < i.Operands.Count && n - 1 < block.Predecessors.Count; n++)
+                    if (ReferenceEquals(i.Operands[n], preCall) && (After(block.Predecessors[n - 1]) || ReferenceEquals(block.Predecessors[n - 1], callBlock))
+                        && openEnds.Contains(block.Predecessors[n - 1])) uses.Add((i, n));
+                continue;
+            }
+            if (!After(block) || !Inside(i)) continue;
+            for (var n = 0; n < i.Operands.Count; n++)
+                if (ReferenceEquals(i.Operands[n], preCall) && !(n == 0 && ReferenceEquals(i.Destination, preCall))) uses.Add((i, n));
+        }
+        if (uses.Count == 0) return;
+        foreach (var (i, n) in uses)
+        {
+            if (n == 10 && i.Operands.Count == 18 && i.OpCode == OpCode.IndirectCall) ReboundV0Slots.AddOrUpdate(i, preCall);
+            i.SetOperand(n, result);
+        }
+        result.Type ??= ((MethodAnalysisContext)call.Operands[0]).ReturnType;
+    }
+
+    // the V0 value a raw call (pointer, result, X0..X7, V0..V7) to a float-returning target carried in; (gap-verify r5) or, when an
+    // earlier float call's rebind put its result in that slot, the V0 value it replaced: the reads of it past this call are this
+    // call's result
+    internal static LocalVariable? PreCallV0(Instruction rawCall, MethodAnalysisContext resolved)
+    {
+        if (!BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) || rawCall.Operands.Count != 18) return null;
+        if (rawCall.Operands[10] is LocalVariable { Register.Name: "V0" } v0) return v0;
+        return ReboundV0Slots.TryGetValue(rawCall, out var original) ? original : null;
+    }
+
+    // a later raw call whose V0 slot a float rebind replaced -> the V0 value that slot held before
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, LocalVariable> ReboundV0Slots = new();
+
+    internal static void ReportUnusedFloatResults(MethodAnalysisContext method)
+    {
+        if (Environment.GetEnvironmentVariable("CPP2IL_FLOAT_RETURN_REPORT") != "1" || method.ControlFlowGraph is not { } cfg) return;
+        foreach (var call in cfg.Instructions)
+        {
+            if (call is not { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] }
+                || !BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType)) continue;
+            if (cfg.Instructions.Any(i => !ReferenceEquals(i, call) && i.Operands.Any(o => Mentions(o, result)))) continue;
+            Console.Error.WriteLine($"FLOAT-RESULT-UNUSED {method.DeclaringType?.FullName}::{method.Name} {method.UnderlyingPointer:X} {call.NativeAddress:X} {target.DeclaringType?.Name}.{target.Name} virtual={call.NativeVirtualDispatch}");
+        }
+    }
+
+    // (gap-verify r5) X0 after a call returning a float is natively whatever the callee left there: a read of it is a stale register
+    // only an argument slot can carry (LevelUpPokemonPanel.LevelUp: get_value's X0 reaches, through the join's X0 phi, the unused
+    // `this` of GetAddExpText - the callee never reads X0, DeadArgumentDefaulting settles it). Uses through phis that end only in
+    // argument slots of calls do not count as reading the call as an integer; any other use does
+    private static bool OnlyCallArguments(ISILControlFlowGraph cfg, Instruction call, LocalVariable result)
+    {
+        var work = new Stack<LocalVariable>();
+        work.Push(result);
+        var seen = new HashSet<LocalVariable>();
+        while (work.Count > 0)
+        {
+            var value = work.Pop();
+            if (!seen.Add(value)) continue;
+            foreach (var i in cfg.Instructions)
+            {
+                if (ReferenceEquals(i, call)) continue;
+                for (var n = 0; n < i.Operands.Count; n++)
+                {
+                    if (!Mentions(i.Operands[n], value)) continue;
+                    if (n == 0 && ReferenceEquals(i.Destination, value)) continue;
+                    if (i.OpCode == OpCode.Phi && n > 0 && i.Operands[n] is LocalVariable && i.Operands[0] is LocalVariable joined)
+                    { work.Push(joined); continue; }
+                    if (i.Operands[n] is LocalVariable && (i.OpCode is OpCode.Call or OpCode.IndirectCall && n >= 2 || i.OpCode == OpCode.CallVoid && n >= 1))
+                        continue;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Every float lane the target's parameters take (V0.. in the raw snapshot `operands` of an IndirectJump/IndirectCall:
+    // pointer, result, X0..X7, V0..V7) holds a value written after the last call before the branch or call
+    internal static int HfaLaneCount(MethodAnalysisContext target) => target.Parameters.Sum(p => Arm64HfaLayout.Fields(p.ParameterType)?.Length
+        ?? (p.ParameterType.FullName is "System.Single" or "System.Double" ? 1 : 0));
+
+    internal static bool HfaLanesFresh(MethodAnalysisContext method, Instruction call, MethodAnalysisContext target, List<IOperand> operands)
+    {
+        var lanes = HfaLaneCount(target);
+        return lanes <= 8 && operands.Count == 2 + 16
+            && Enumerable.Range(0, lanes).All(lane => LaneWrittenSinceLastCall(method, call, operands[2 + 8 + lane]));
+    }
+
+    // (BDSP gap-eh round 4) `operand`, read by `branch`, was written after the last call on every path to the branch (through
+    // phis: each incoming value at the end of its edge); an operand with no writer is the method's incoming value, so no call
+    // may precede the branch
+    // (gap-eh round 5) callResults: a float a call returned (its result local, Single/Double) counts as written by that call
+    // (gap-calls r10) the local of the stack slot an indirect call's X8 pointed at: the one local whose address a plain move takes
+    internal static LocalVariable? HiddenBufferLocal(MethodAnalysisContext method, Instruction call)
+    {
+        if (call.NativeIndirectHiddenBufferSlot is not { } slot || method.ControlFlowGraph is not { } cfg) return null;
+        var locals = cfg.Instructions.SelectMany(i => i.Operands).OfType<AddressOf>().Select(a => a.Target).OfType<LocalVariable>()
+            .Where(l => l.Register.Name == slot).Distinct().ToList();
+        return locals.Count == 1 && locals[0].Type is null or { IsValueType: true } ? locals[0] : null;
+    }
+
+    internal static bool Mentions(IOperand operand, LocalVariable local) => operand switch
+    {
+        LocalVariable l => ReferenceEquals(l, local),
+        MemoryOperand m => m.Base is { } b && Mentions(b, local) || m.Index is { } x && Mentions(x, local),
+        AddressOf a => Mentions(a.Target, local),
+        FieldReference f => ReferenceEquals(f.Local, local),
+        _ => false,
+    };
+
+    internal static bool LaneWrittenSinceLastCall(MethodAnalysisContext method, Instruction branch, IOperand operand, bool callResults = false)
+    {
+        if (method.ControlFlowGraph is not { } cfg || operand is not LocalVariable lane) return false;
+        var block = cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(branch));
+        return block != null && Fresh(cfg, lane, block, block.Instructions.IndexOf(branch), 0, callResults);
+    }
+
+    private static bool FloatCallResult(Instruction writer, LocalVariable lane)
+        => writer is { OpCode: OpCode.Call, Operands: [MethodAnalysisContext target, LocalVariable result, ..] } && ReferenceEquals(result, lane)
+           && BaseCallingConventionResolver.IsFloatingPoint(target.ReturnType);
+
+    private static bool IsCallInstruction(Instruction i) => i.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall && !i.NativeInlineOperation;   // (gap-calls r9) a lowered intrinsic is no call
+
+    private static bool Fresh(ISILControlFlowGraph cfg, LocalVariable lane, Block end, int endIndex, int depth, bool callResults = false)
+    {
+        if (depth > 8) return false;
+        var writers = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, lane)).ToArray();
+        if (writers.Length > 1 || writers.Any(w => IsCallInstruction(w) && !(callResults && FloatCallResult(w, lane)))) return false;
+        var writer = writers.FirstOrDefault();
+        var writerBlock = writer == null ? null : cfg.Blocks.FirstOrDefault(b => b.Instructions.Contains(writer));
+        if (writer != null && writerBlock == null) return false;
+        if (ReferenceEquals(writerBlock, end) && end.Instructions.IndexOf(writer!) is var w && w < endIndex)
+        {
+            if (end.Instructions.Skip(w + 1).Take(endIndex - w - 1).Any(IsCallInstruction)) return false;
+            return writer!.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth, callResults);
+        }
+        if (end.Instructions.Take(endIndex).Any(IsCallInstruction)) return false;
+        var seen = new HashSet<Block> { end };
+        var pending = new Queue<Block>(end.Predecessors);
+        while (pending.TryDequeue(out var current))
+        {
+            if (!seen.Add(current)) continue;
+            if (seen.Count > 256) return false;
+            if (ReferenceEquals(current, writerBlock))
+            {
+                if (current.Instructions.Skip(current.Instructions.IndexOf(writer!) + 1).Any(IsCallInstruction)) return false;
+                continue;
+            }
+            if (current.Instructions.Any(IsCallInstruction)) return false;
+            if (ReferenceEquals(current, cfg.EntryBlock)) { if (writer != null) return false; continue; }
+            foreach (var p in current.Predecessors) pending.Enqueue(p);
+        }
+        return writer == null || writer.OpCode != OpCode.Phi || PhiInputsFresh(cfg, writer, writerBlock!, depth, callResults);
+    }
+
+    private static bool PhiInputsFresh(ISILControlFlowGraph cfg, Instruction phi, Block block, int depth, bool callResults = false)
+    {
+        if (phi.Operands.Count - 1 != block.Predecessors.Count) return false;
+        for (var n = 1; n < phi.Operands.Count; n++)
+        {
+            var from = block.Predecessors[n - 1];
+            if (phi.Operands[n] is not LocalVariable input || !Fresh(cfg, input, from, from.Instructions.Count, depth + 1, callResults)) return false;
+        }
+        return true;
+    }
+
     internal sealed record LateFieldVirtualWitness(LocalVariable Receiver, LocalVariable Klass,
         TypeAnalysisContext ReceiverType, MethodAnalysisContext Target);
 
@@ -951,7 +1447,7 @@ public static class MetadataResolver
         Instruction call, RuntimeMetadataLayout layout)
     {
         if (method.ControlFlowGraph is not { } cfg || method.AppContext.Binary.PointerSizeBytes != 8
-            || layout.VTable != 0x128 || call.OpCode != OpCode.IndirectCall
+            || !layout.IsVerified64 || call.OpCode != OpCode.IndirectCall
             || call.Operands is not [LocalVariable pointer, LocalVariable result, LocalVariable receiver, ..]) return null;
         var writes = cfg.Blocks.SelectMany(b => b.Instructions).Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
@@ -1028,8 +1524,7 @@ public static class MetadataResolver
 
     public static int ResolveLateFieldVirtualCalls(MethodAnalysisContext method)
     {
-        if (method.ControlFlowGraph == null || method.AppContext.UnityVersion.Major != 2018
-            || method.AppContext.UnityVersion.Minor != 4
+        if (method.ControlFlowGraph == null || !RuntimeMetadataLayout.IsVerifiedProfile(method.AppContext.UnityVersion)
             || method.AppContext.InstructionSet is not Cpp2IL.Core.InstructionSets.NewArmV8InstructionSet) return 0;
         var layout = RuntimeMetadataLayout.For(method);
         var calls = new Dictionary<Instruction, LateFieldVirtualWitness>();
@@ -1127,13 +1622,66 @@ public static class MetadataResolver
     private static MethodAnalysisContext BaseMethodOf(MethodAnalysisContext method) =>
         method is ConcreteGenericMethodAnalysisContext { BaseMethodContext: { } baseMethod } ? baseMethod : method;
 
-    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call)
+    // (BDSP fork) a MethodInfo argument merged from several paths that each load the SAME MethodInfo (a switch whose arms all
+    // construct the same ValueTuple<PeriodOfDay, float, float>, then one shared constructor call): the phi is that MethodInfo
+    private static Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext> MergedMethodInfos(MethodAnalysisContext method)
+    {
+        var result = new Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext>();
+        // a local whose single definition is a move of the MethodInfo itself
+        foreach (var definition in method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Move && i.Operands is [LocalVariable, RuntimeMethodInfoAnalysisContext])
+                     .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1))
+            result[definition.Key] = (RuntimeMethodInfoAnalysisContext)definition.Single().Operands[1];
+        if (method.ControlFlowGraph.Instructions.Any(i => i.OpCode != OpCode.Move && i.Destination is LocalVariable d && result.ContainsKey(d)))
+            result.Clear();   // (not single-assignment after all)
+        var phis = method.ControlFlowGraph!.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Operands.Count > 1 && i.Operands[0] is LocalVariable).ToList();
+        for (var round = 0; round < 4; round++)
+        {
+            var grown = false;
+            foreach (var phi in phis)
+            {
+                var target = (LocalVariable)phi.Operands[0];
+                if (result.ContainsKey(target)) continue;
+                RuntimeMethodInfoAnalysisContext? same = null;
+                var all = true;
+                foreach (var source in phi.Operands.Skip(1))
+                {
+                    var info = source is LocalVariable l && result.TryGetValue(l, out var known) ? known : AsMethodInfo(source);
+                    // (each metadata usage builds its own context object: compare the method's identity, not the reference)
+                    if (info?.RepresentedMethod == null || same != null && !ReferenceEquals(same.RepresentedMethod, info.RepresentedMethod)
+                        && MethodIdentity(same.RepresentedMethod) != MethodIdentity(info.RepresentedMethod)) { all = false; break; }
+                    same ??= info;
+                }
+                if (all && same != null) { result[target] = same; grown = true; }
+            }
+            if (!grown) break;
+        }
+        return result;
+    }
+
+    private static string MethodIdentity(MethodAnalysisContext method)
+        => method.DeclaringType?.FullName + "::" + method.Name
+           + (method is ConcreteGenericMethodAnalysisContext { MethodGenericParameters: { Count: > 0 } arguments } ? "<" + string.Join(",", arguments.Select(a => a.FullName)) + ">" : "")
+           + "(" + string.Join(",", method.Parameters.Select(p => p.ParameterType.FullName)) + ")";
+
+    private static RuntimeMethodInfoAnalysisContext? GetMergedMethodInfoArgument(Instruction call, Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext> merged)
+    {
+        if (merged.Count == 0) return null;
+        var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        for (var i = call.Operands.Count - 1; i >= firstArg; i--)
+            if (call.Operands[i] is LocalVariable local && merged.TryGetValue(local, out var info))
+                return info;
+            else if (call.Operands[i] is LocalVariable { Type: RuntimeMethodInfoAnalysisContext { RepresentedMethod: not null } })
+                return null;   // the nearest MethodInfo argument is a different, known one
+        return null;
+    }
+
+    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call, MethodAnalysisContext? skip = null)
     {
         var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
 
         for (var i = call.Operands.Count - 1; i >= firstArg; i--)
         {
-            if (AsMethodInfo(call.Operands[i]) is { } methodInfo)
+            if (AsMethodInfo(call.Operands[i]) is { } methodInfo && !(skip != null && ReferenceEquals(methodInfo.RepresentedMethod, skip)))
                 return methodInfo;
         }
 
@@ -1205,4 +1753,32 @@ public static class MetadataResolver
             instr.SetOperand(0, new FieldReference(field, local, (int)memory.Addend));
         }
     }
+
+    // (gap-dispatch) see the union note at the plain field lookup: null unless the owner has several instance fields at this offset
+    private static FieldAnalysisContext? UnionFieldByRegisterClass(FieldAnalysisContext first, long offset, int width, IOperand other)
+    {
+        var siblings = first.DeclaringType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+            && f.BackingData?.FieldOffset == offset).ToList();
+        if (siblings.Count < 2) return null;
+        bool? wantFloat = other switch
+        {
+            Immediate => false,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] == 'V' => true,
+            LocalVariable { Register.Name: { Length: > 0 } reg } when reg[0] is 'X' or 'W' => false,
+            _ => null,
+        };
+        if (wantFloat == null) return null;
+        static bool IsFloat(TypeAnalysisContext t) => t.FullName is "System.Single" or "System.Double";
+        static bool IsIntegral(TypeAnalysisContext t) => (t.IsEnumType ? t.EnumUnderlyingType : t)?.FullName is "System.Int32" or "System.UInt32"
+            or "System.Int64" or "System.UInt64" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte";
+        static long Width(TypeAnalysisContext t) => TypeSizes.UnboxedSize(t.IsEnumType ? t.EnumUnderlyingType ?? t : t, 8);
+        var matching = siblings.Where(f => f.FieldType.IsValueType && (wantFloat.Value ? IsFloat(f.FieldType) : IsIntegral(f.FieldType))
+            && Width(f.FieldType) == width).ToList();
+        if (matching.Count == 0 || matching.Contains(first)) return null;
+        // the exact type of the value when it is known (uint -> ubits), else the first of the class
+        var exact = other is LocalVariable { Type: { } valueType } ? matching.FirstOrDefault(f => TrivialConstructorRecovery.SameType(f.FieldType, valueType)) : null;
+        return exact ?? matching[0];
+    }
+    // (gap-memory r21) the local a field path starts from
+    private static LocalVariable? RootLocal(FieldReference f) { for (var hop = 0; hop < 16 && f.Parent != null; hop++) f = f.Parent; return f.Local; }
 }

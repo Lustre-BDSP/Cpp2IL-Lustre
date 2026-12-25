@@ -44,6 +44,13 @@ public static class CopyCoalescer
             candidates.UnionWith(group);
 
         var interference = BuildInterference(cfg, candidates);
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        foreach (var instruction in cfg.Instructions)
+            if (Defined(instruction) is { } defined)
+            {
+                if (!definitions.TryGetValue(defined, out var list)) definitions[defined] = list = [];
+                list.Add(instruction);
+            }
         var groups = new DisjointSet(candidates);
 
         foreach (var group in escapedSlots)
@@ -54,6 +61,8 @@ public static class CopyCoalescer
                 var b = groups.Find(group[i]);
 
                 if (a == b || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
+                    continue;
+                if (!HandleSafe(a, b, groups, definitions) || !HandleSafe(b, a, groups, definitions))
                     continue;
 
                 groups.Union(a, b);
@@ -72,10 +81,38 @@ public static class CopyCoalescer
             if (a == b || Interferes(interference, groups, a, b))
                 continue;
 
+            // (BDSP 2026-12-02) a runtime handle (static fields / class / method / field info) is pointer PROVENANCE: an untyped
+            // group takes it only when every value it holds is that handle (each definition a copy from the handle's group). A
+            // phi of (String.static_fields, &obj._name) joined through an untyped copy otherwise became String.static_fields on
+            // both edges, and the load through it String.Empty on every path (SceneDatabase.GetAssetBundleName)
+            if (!HandleSafe(a, b, groups, definitions) || !HandleSafe(b, a, groups, definitions))
+                continue;
+
             groups.Union(a, b);
         }
 
         Rewrite(cfg, groups);
+    }
+
+    private static bool IsHandle(TypeAnalysisContext? type) => type is RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+        or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext;
+
+    // Joining the untyped group <paramref name="untyped"/> to the handle-typed group <paramref name="handle"/> is safe only when every
+    // member of the untyped group is defined solely by copies from members of the handle group (or from locals of that same handle type).
+    private static bool HandleSafe(LocalVariable handle, LocalVariable untyped, DisjointSet groups, Dictionary<LocalVariable, List<Instruction>> definitions)
+    {
+        if (!IsHandle(handle.Type) || untyped.Type != null) return true;
+        foreach (var member in groups.Members(untyped))
+        {
+            if (!definitions.TryGetValue(member, out var defs)) continue;
+            foreach (var def in defs)
+            {
+                if (def is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) return false;
+                if (groups.Find(source) == handle || groups.Find(source) == untyped) continue;
+                if (source.Type == null || !ReferenceEquals(source.Type, handle.Type)) return false;
+            }
+        }
+        return true;
     }
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)
@@ -248,12 +285,14 @@ public static class CopyCoalescer
     private static IEnumerable<LocalVariable> Used(Instruction instruction)
     {
         var defined = Defined(instruction);
+        // (gap-ssa) only the destination operand itself is not a read: `x = x + 1` (a local that is not single-assignment) reads x
+        var definedAt = defined == null ? -1 : instruction.OpCode == OpCode.Call ? 1 : 0;
 
-        foreach (var operand in instruction.Operands)
+        for (var n = 0; n < instruction.Operands.Count; n++)
         {
-            switch (operand)
+            switch (instruction.Operands[n])
             {
-                case LocalVariable local when !ReferenceEquals(local, defined):
+                case LocalVariable local when !(n == definedAt && ReferenceEquals(local, defined)):
                     yield return local;
                     break;
                 case MemoryOperand memory:
@@ -275,6 +314,14 @@ public static class CopyCoalescer
                     break;
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
+                    break;
+                // (BDSP fix pass) &arr[i] reads arr and i where it stands: ArrayRecovery folds `x9 = arr + i*8` into the store
+                // after the native `add x8, x8, #1` (RectangularArrays.RectangularBTL_ACTION_PARAMArray), so the old i stays live
+                // past the increment - unseen, i and i+1 shared one local and the store hit arr[i+1] (IndexOutOfRange)
+                case AddressOf { Target: ArrayAccess addressedElement }:
+                    yield return addressedElement.Array;
+                    if (addressedElement.Index is LocalVariable addressedIndex)
+                        yield return addressedIndex;
                     break;
                 case AddressOf { Target: FieldReference fieldAddress } when fieldAddress.RequiresReceiver:
                     yield return fieldAddress.Local;
@@ -316,6 +363,11 @@ public static class CopyCoalescer
                             break;
                         case AddressOf { Target: LocalVariable addressed } addressOf:
                             addressOf.Target = groups.Find(addressed);
+                            break;
+                        case AddressOf { Target: ArrayAccess addressedElement }:
+                            addressedElement.Array = groups.Find(addressedElement.Array);
+                            if (addressedElement.Index is LocalVariable addressedIndex)
+                                addressedElement.Index = groups.Find(addressedIndex);
                             break;
                         case AddressOf { Target: FieldReference addressField } when addressField.RequiresReceiver:
                             addressField.ReplaceLocal(addressField.Local, groups.Find(addressField.Local));

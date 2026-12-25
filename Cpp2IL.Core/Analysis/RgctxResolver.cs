@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -23,6 +24,28 @@ public static class RgctxResolver
         var pointerSize = is32Bit ? 4 : 8;
 
         var changed = false;
+
+        // (gap-memory r21) a phi of the same method's MethodInfo on every way in (UIManager.GetPokemonAssetbundleName: inlined
+        // Array.Empty<object>() in a tail shared by two arms, each loading methodof(Array.Empty<object>) itself) is that MethodInfo
+        for (var grew = true; grew;)
+        {
+            grew = false;
+            foreach (var phi in method.ControlFlowGraph!.Instructions)
+            {
+                if (phi is not { OpCode: OpCode.Phi } || phi.Operands.Count < 3 || phi.Operands[0] is not LocalVariable { Type: null } merged) continue;
+                RuntimeMethodInfoAnalysisContext? common = null; var same = true;
+                foreach (var input in phi.Operands.Skip(1))
+                {
+                    if (input is LocalVariable l && ReferenceEquals(l, merged)) continue;
+                    if (input is not LocalVariable { Type: RuntimeMethodInfoAnalysisContext info }
+                        || common != null && !SameMethod(common.RepresentedMethod, info.RepresentedMethod)) { same = false; break; }
+                    common ??= info;
+                }
+                if (!same || common == null) continue;
+                merged.Type = common;
+                grew = changed = true;
+            }
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -63,13 +86,24 @@ public static class RgctxResolver
             if (!DescribesSameThing(destination.Type, resolved))
                 destination.Type = resolved;
 
-            // The address read is meaningless in managed, so replace it
-            instruction.SetOperand(1, resolved);
+            // The address read is meaningless in managed, so replace it. (BDSP 2026-11-30) A class the same way a metadata usage
+            // gives one: the local is the Il2CppClass<T> handle, the value plain T. The wrapper as the value made later typing wrap
+            // it again (Il2CppClass<Il2CppClass<T>>), so the class-init / static-field recognizers never saw a class: inlined
+            // Array.Empty<T>() and other generic statics stayed raw [klass+0x12E] loads.
+            instruction.SetOperand(1, resolved is RuntimeClassTypeAnalysisContext runtimeClass ? runtimeClass.RepresentedType : resolved);
             changed = true;
         }
 
         return changed;
     }
+
+    // one method instantiation: the same context, or the same generic method over the same type arguments
+    private static bool SameMethod(MethodAnalysisContext a, MethodAnalysisContext b)
+        => ReferenceEquals(a, b) || a is ConcreteGenericMethodAnalysisContext ca && b is ConcreteGenericMethodAnalysisContext cb
+            && ReferenceEquals(ca.BaseMethodContext, cb.BaseMethodContext)
+            && ca.TypeGenericParameters.Count == cb.TypeGenericParameters.Count && ca.MethodGenericParameters.Count == cb.MethodGenericParameters.Count
+            && ca.TypeGenericParameters.Zip(cb.TypeGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second))
+            && ca.MethodGenericParameters.Zip(cb.MethodGenericParameters).All(p => TrivialConstructorRecovery.SameType(p.First, p.Second));
 
     private static bool DescribesSameThing(TypeAnalysisContext? existing, TypeAnalysisContext candidate) =>
         (existing, candidate) switch
@@ -87,6 +121,10 @@ public static class RgctxResolver
 
         return cache[index] = resolve();
     }
+
+    // (gap-dispatch r3b) for RgctxCallTargetRecovery, before any local is typed
+    internal static TypeAnalysisContext? ResolveTypeEntryFor(TypeAnalysisContext owner, int index) => ResolveTypeEntry(owner, index);
+    internal static TypeAnalysisContext? ResolveMethodEntryFor(MethodAnalysisContext owner, int index) => ResolveMethodEntry(owner, index);
 
     private static TypeAnalysisContext? ResolveTypeEntry(TypeAnalysisContext instance, int index)
     {

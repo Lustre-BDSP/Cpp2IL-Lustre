@@ -32,8 +32,19 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         Logger.InfoNewline($"Key function addresses found in {DateTime.Now.Subtract(start).TotalMilliseconds}ms");
 
         IlGenerator.InjectHelpersType(context);
+        BitCastValueRecovery.InjectPlayerCorlibMembers(context);
+        // (gap-enginefields) public accessors of non-public engine/BCL fields the dump stripped (Keyframe.get_outWeight, Vector3Int.set_z)
+        EngineFieldAccessorRecovery.PrepareAssemblies(context);
 
-        return base.BuildAssemblies(context);
+        var assemblies = base.BuildAssemblies(context);
+        // (gap-inline) CPP2IL_INLINE_TARGETS=<keys>: inlined copies of the edit layer's targets back to calls, once every body exists
+        if (InlinedCallLift.TargetsFromEnvironment() is { } targets)
+        {
+            var found = InlinedCallLift.Run(assemblies.Select(a => a.ManifestModule!).Where(m => m != null), targets,
+                Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_WHOLE") == "1", message => Logger.InfoNewline(message));
+            if (Environment.GetEnvironmentVariable("CPP2IL_INLINE_LIFT_REPORT") is { Length: > 0 } report) InlinedCallLift.WriteReport(report, found);
+        }
+        return assemblies;
     }
 
     protected override void PrepareMethodBodies(ApplicationAnalysisContext context)
@@ -86,6 +97,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         Logger.InfoNewline($"Prepared {count} pure field-initialization constructor templates.");
     }
 
+    private static readonly Lazy<HashSet<ulong>?> OnlyRvas = new(() =>
+        Environment.GetEnvironmentVariable("CPP2IL_ONLY_RVAS") is { Length: > 0 } path
+            ? File.ReadLines(path).Select(l => l.Split('\t')[0].Trim()).Where(f => f.Length > 0)
+                .Select(f => ulong.TryParse(f.StartsWith("0x") ? f[2..] : f, System.Globalization.NumberStyles.HexNumber, null, out var v) ? v : ulong.MaxValue)
+                .Where(v => v != ulong.MaxValue).ToHashSet()
+            : null);
+
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
     {
         var module = methodDefinition.DeclaringModule!;
@@ -99,7 +117,10 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         methodDefinition.CilMethodBody = new();
         var instructions = methodDefinition.CilMethodBody.Instructions;
 
-        if (shouldSkip)
+        // (BDSP fork) CPP2IL_ONLY_RVAS=<file>: recover only the methods at these RVAs (hex, first column - an address map or a
+        // callflow candidates.tsv works), every other body a stub. For checking a fix on the methods it is meant to change in
+        // seconds instead of a full generation; preparation (templates, key functions) still sees the whole program.
+        if (shouldSkip || (OnlyRvas.Value is { } only && !only.Contains(methodContext.Rva)))
         {
             FillMethodBodyWithStub(methodDefinition);
             return;
@@ -109,34 +130,55 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
-            methodContext.Analyze();
-            UnusedInstanceReceiverRecovery.Run(methodContext);
+            // (BDSP fork) try/catch/finally live in native landing pads the recovered flow never reaches: refuse, do not
+            // emit a body that silently drops them (CPP2IL_RECOVER_NATIVE_EH=1 recovers them anyway, handlers lost)
+            // (2026-11-30) unless NativeTryRegions recovers them (CPP2IL_EH_HELPERS set): it refuses every shape it does not prove
+            if (!NativeExceptionHandlers.Disabled && !NativeTryRegions.Enabled && NativeExceptionHandlers.HasLandingPads(methodContext))
+                throw new DecompilerException("Native exception handlers (try/catch/finally landing pads) are not recovered");
 
-            InlinedConstructorRecovery.Run(methodContext);
-            StructuralConstructorRecovery.Run(methodContext);
-            TrivialConstructorRecovery.Run(methodContext);
-            ForwardedConstructorRecovery.Run(methodContext);
-            MergedAllocationRecovery.Run(methodContext);
-            ArgumentForwardingConstructorRecovery.Run(methodContext);
-            ConstantFieldConstructorRecovery.Run(methodContext);
-            ParameterizedBaseInitializerRecovery.Run(methodContext);
-            EmptyObjectBaseConstructorRecovery.Run(methodContext);
-            ConstructorPrologueRecovery.Run(methodContext);
-            ZeroStateConstructorRecovery.Run(methodContext);
-            // Constructor reconstruction consumes allocation-adjacent stores;
-            // do not hide those stores behind setters before it has run.
-            InlinedFieldMethodRecovery.Run(methodContext);
-
-            if (methodContext.ConvertedIsil.Count == 0)
-                throw new DecompilerException("No native instructions were recovered.");
-            else
-                IlGenerator.GenerateIl(methodContext, methodDefinition);
+            var _prof = Cpp2IL.Core.Analysis.AnalysisProfiler.Start(methodContext, "post");
+            // (gap-calls r11) a by-value copy refused at a late-resolved call: analyse again with that call's target known
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    GenerateOnce(methodContext, methodDefinition, _prof);
+                    break;
+                }
+                catch (ByValueCopyException copy) when (attempt < 4 && copy.CallSite != 0
+                    && (methodContext.ByValueCallHints == null || !methodContext.ByValueCallHints.ContainsKey(copy.CallSite)))
+                {
+                    var hints = methodContext.ByValueCallHints ?? new Dictionary<ulong, MethodAnalysisContext>();
+                    hints[copy.CallSite] = copy.Target;
+                    // every other resolved call taking a > 16-byte struct by value too (BoxWindow..cctor: 33 List<ValueTuple`5>.Add),
+                    // so one more attempt covers them all
+                    if (methodContext.ControlFlowGraph is { } failedGraph)
+                        foreach (var other in failedGraph.Instructions)
+                            // (and every other resolved call, so the byte simulation knows which argument registers it takes: a stale
+                            // frame address in X3 of an interface call no longer clears the frame - SetPfxParam's PfxParam copies)
+                            if (other.IsCall && other.NativeAddress != 0 && other.Operands.Count > 0 && other.Operands[0] is MethodAnalysisContext resolvedTarget)
+                                hints.TryAdd(other.NativeAddress, resolvedTarget);
+                    methodContext.ReleaseGeneratedMethodData();
+                    methodContext.ByValueCallHints = hints;
+                    methodDefinition.CilMethodBody = new();
+                }
+            }
+            _prof?.Finish();
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
             Interlocked.Increment(ref SuccessfulMethodCount);
         }
         catch (Exception e)
+        {
+            HandleFailure(e);
+        }
+
+        methodContext.ReleaseGeneratedMethodData();
+        methodContext.ByValueCallHints = null;
+        return;
+
+        void HandleFailure(Exception e)
         {
             // Known analysis limitations (DecompilerException) get a one-line warning; anything
             // else is an unexpected bug and keeps its (collapsed) stack trace.
@@ -149,21 +191,45 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
             else
                 Logger.ErrorNewline($"Decompiling {methodContext.FullName} failed: {detail}");
-            
+
             methodDefinition.CilMethodBody = new();
-            instructions = methodDefinition.CilMethodBody.Instructions;
+            var failed = methodDefinition.CilMethodBody.Instructions;
 
             var factory = module.CorLibTypeFactory;
             var exceptionCtor = factory.CorLibScope
                 .CreateTypeReference("System", "Exception")
                 .CreateMemberReference(".ctor", MethodSignature.CreateInstance(factory.Void, [factory.String]));
 
-            instructions.Add(CilOpCodes.Ldstr, "Cpp2IL recovery failure: " + detail);
-            instructions.Add(CilOpCodes.Newobj, exceptionCtor);
-            instructions.Add(CilOpCodes.Throw);
+            failed.Add(CilOpCodes.Ldstr, "Cpp2IL recovery failure: " + detail);
+            failed.Add(CilOpCodes.Newobj, exceptionCtor);
+            failed.Add(CilOpCodes.Throw);
         }
+    }
 
-        methodContext.ReleaseAnalysisData();
+    private static void GenerateOnce(MethodAnalysisContext methodContext, MethodDefinition methodDefinition, Cpp2IL.Core.Analysis.AnalysisProfiler? _prof)
+    {
+            methodContext.Analyze(); _prof?.Mark();
+            UnusedInstanceReceiverRecovery.Run(methodContext); _prof?.Mark();
+
+            InlinedConstructorRecovery.Run(methodContext); _prof?.Mark();
+            StructuralConstructorRecovery.Run(methodContext); _prof?.Mark();
+            TrivialConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ForwardedConstructorRecovery.Run(methodContext); _prof?.Mark();
+            MergedAllocationRecovery.Run(methodContext); _prof?.Mark();
+            ArgumentForwardingConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ConstantFieldConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ParameterizedBaseInitializerRecovery.Run(methodContext); _prof?.Mark();
+            EmptyObjectBaseConstructorRecovery.Run(methodContext); _prof?.Mark();
+            ConstructorPrologueRecovery.Run(methodContext); _prof?.Mark();
+            ZeroStateConstructorRecovery.Run(methodContext); _prof?.Mark();
+            // Constructor reconstruction consumes allocation-adjacent stores;
+            // do not hide those stores behind setters before it has run.
+            InlinedFieldMethodRecovery.Run(methodContext); _prof?.Mark();
+
+            if (methodContext.ConvertedIsil.Count == 0)
+                throw new DecompilerException("No native instructions were recovered.");
+            else
+                IlGenerator.GenerateIl(methodContext, methodDefinition); _prof?.Mark();
     }
 
     // Explicit opt-in for native-backed framework methods only. A method

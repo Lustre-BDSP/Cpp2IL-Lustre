@@ -99,6 +99,10 @@ public class Instruction : IOperand
     public int NativeReadSize;
     // Proven width of a lifted integer arithmetic/shift result, not an inferred pointer/type.
     public int NativeArithmeticSize;
+    // (gap-dispatch r4) the native register width (4: W, 8: X) of a lifted AND / ORR / EOR, read by IL generation only
+    public int NativeLogicalSize;
+    // (gap-verify F3) a native bitwise complement (ARM mvn): ~x whatever x's type - never the logical !x of a 0/1 flag
+    public bool NativeBitwiseNot;
     // Original multiply input width/sign, retained without hiding affine
     // address expressions behind scalar casts before array/field recovery.
     public int NativeMultiplyInputSize;
@@ -124,12 +128,26 @@ public class Instruction : IOperand
     // A separately proven native null guard is carried by CIL callvirt on a
     // NONvirtual method. This does not claim vtable or interface dispatch.
     public bool NativeNullCheckedCall;
+    // (BDSP fork) FMOV Sd, Wn / Dd, Xn: the destination gets the source's BITS (not its numeric value)
+    public int NativeBitCast;   // 4 (S <- W) or 8 (D <- X); -4 (W <- S) or -8 (X <- D); 0 = not a bit cast
     // Original direct native entry, captured before metadata replaces the raw
     // call operand. Not inferred from a generic definition's boxed wrapper.
     public ulong NativeDirectCallTarget;
+    // (gap-rejects r9) `constrained. T callvirt I::M` - an interface method called on a generic-parameter-typed receiver held in
+    // that local (the receiver operand is the T-typed local itself; the emitter takes its address)
+    public TypeAnalysisContext? ConstrainedType;
+    // (BDSP 2026-11-30) the native instruction this was lifted from (0: synthetic). Native exception regions are native address
+    // spans; membership survives the passes that merge, split or rebuild blocks.
+    public ulong NativeAddress;
     // Exact pre-SSA result-storage extent, proved by unanimous native ABI or
     // the call's own reaching MethodInfo and registered native entry.
     public int NativeReturnStorageSize;
+    // (gap-calls r9) a managed call standing for ONE native non-call instruction (FMIN/FMAX as Math.Min/Max, FRINT*/FSQRT/FCVT*
+    // rounding as Math.Floor/..): natively nothing is called, no argument or result register beyond its own operands is clobbered
+    public bool NativeInlineOperation;
+    // (gap-calls r10) an indirect call made with X8 = the address of this stack slot (by name, recorded before SSA): the hidden
+    // return buffer, should the call resolve to a method returning a large struct
+    public string? NativeIndirectHiddenBufferSlot;
 
     public bool IsFallThrough =>
         OpCode switch
@@ -154,6 +172,18 @@ public class Instruction : IOperand
         OpCode = opcode;
         _operands = operands;
         ResetSources();
+    }
+
+    // (gap-calls r3) an independent copy (own operand list and argument snapshots, every native fact kept) under a new index
+    public Instruction CloneWithIndex(int index)
+    {
+        var copy = (Instruction)MemberwiseClone();
+        copy.Index = index;
+        copy._operands = new List<IOperand>(_operands);
+        copy._arm64IndirectArgumentSnapshot = (IOperand[]?)_arm64IndirectArgumentSnapshot?.Clone();
+        copy._arm64DirectArgumentSnapshot = (IOperand[]?)_arm64DirectArgumentSnapshot?.Clone();
+        copy.ResetSources();
+        return copy;
     }
 
     [MemberNotNull(nameof(_operands))]
@@ -278,6 +308,7 @@ public class Instruction : IOperand
 
             OpCode.Box or OpCode.IsInst or OpCode.CastClass or OpCode.Unbox or OpCode.UnboxAny => [_operands[2]],
             OpCode.ArrayNullCheck => [_operands[0]],
+            OpCode.ObjectNullCheck => [_operands[0]],
             OpCode.NumericConvert => [_operands[3]],
             OpCode.LoadVirtualFunction => [_operands[2]],
             OpCode.NewVirtualDelegate => [_operands[3]],

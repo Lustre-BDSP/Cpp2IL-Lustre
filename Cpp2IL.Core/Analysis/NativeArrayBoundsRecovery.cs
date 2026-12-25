@@ -18,15 +18,15 @@ public static class NativeArrayBoundsRecovery
     private const ulong Factory=0xAAE400;
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext,Lazy<bool>> Profiles=new();
     private static bool Supports(ApplicationAnalysisContext app)
-        =>app.Binary.PointerSizeBytes==8 && app.UnityVersion.Major==2018 && app.UnityVersion.Minor==4
+        =>app.Binary.PointerSizeBytes==8 && RuntimeMetadataLayout.IsVerifiedProfile(app.UnityVersion)
             && Profiles.GetValue(app,owner=>new Lazy<bool>(()=>
             {
                 if(!CheckedUnboxRecovery.Supports(owner) || owner.Metadata.BaseStream is not MemoryStream stream
-                    || !string.Equals(Convert.ToHexString(SHA256.HashData(stream.ToArray())),
+                    || !string.Equals(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(stream.ToArray())),
                         "78e2ee2e6738511c08c9a0c0bdc1304c8d4f21740dc19958bb8b6690cfe3140e",StringComparison.OrdinalIgnoreCase)
                     || !owner.Binary.TryMapVirtualAddressToRaw(Factory,out var raw)
                     || raw<0 || raw>owner.Binary.RawLength-56)return false;
-                return string.Equals(Convert.ToHexString(SHA256.HashData(owner.Binary.GetRawBinaryContent().Slice((int)raw,56))),
+                return string.Equals(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(owner.Binary.GetRawBinaryContent().Slice((int)raw,56))),
                     "4bc67eb46897947e99a08b0bef6a3ba24890243f83401e89dea92ac96c86699b",StringComparison.OrdinalIgnoreCase);
             })).Value;
 

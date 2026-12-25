@@ -1,3 +1,16 @@
+# Cpp2IL-Lustre
+
+The code generator of [Lustre](https://github.com/Lustre-BDSP/Lustre): a version of [Cpp2IL](https://github.com/SamboyCoding/Cpp2IL)
+(Sam Byass and contributors), based on [y52en's branch](https://github.com/y52en/Cpp2IL-Vibe-Coding) with method body recovery.
+
+It is made for one purpose: from a player's own copy of one Unity game it recovers assemblies complete enough to run on a PC. Many of
+its passes are fitted to that game's compiler output and are of little use elsewhere. For anything else, use the original. It contains
+no game code and no game files. MIT License, as the original ([LICENSE](LICENSE)).
+
+Everything below is the original's own readme.
+
+---
+
 # Cpp2IL
 
 [![NuGet](https://img.shields.io/nuget/v/Samboy063.Cpp2IL.Core)](https://www.nuget.org/packages/Samboy063.Cpp2IL.Core/)

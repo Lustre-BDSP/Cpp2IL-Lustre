@@ -37,16 +37,57 @@ public class StackAnalyzer
 
         analyzer.TraverseGraph(graph.EntryBlock);
 
+        // (gap-dispatch) the stack depth at each indirect call: its outgoing stack arguments ([sp + k] at the call) are the slots
+        // NameForSlot(depth + k) - a resolved interface call reads them (IDigFade.FadeStart's float after two Colors in V0-V7)
+        // The writes of those slots in the call's block (nothing reads them in the IR: the raw call lists registers only) are
+        // kept from dead-code elimination until interface recovery has had them (ReleaseOutgoingStores)
+        foreach (var block in graph.Blocks)
+            for (var c = 0; c < block.Instructions.Count; c++)
+            {
+                var call = block.Instructions[c];
+                if (call.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump) || !analyzer._instructionState.TryGetValue(call, out var state)) continue;
+                CallDepth.AddOrUpdate(call, new System.Runtime.CompilerServices.StrongBox<int>(state.Size));
+                for (var k = c - 1; k >= 0; k--)
+                {
+                    var write = block.Instructions[k];
+                    if (write.IsCall || write.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) break;
+                    if (write is { OpCode: OpCode.Move, Operands: [StackOffset { Offset: >= 0 and < 0x80 }, ..] }
+                        && analyzer._instructionState.TryGetValue(write, out var at) && at.Size == state.Size)
+                        OutgoingStores.AddOrUpdate(write, call);
+                }
+            }
+
         // The exit block has no outgoing state if it was never reached (e.g. every path loops or
         // throws). That's fine - just skip the end-of-method stack balance check in that case.
-        if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) && outDelta.Size != 0)
+        // (BDSP fork) only a path that RETURNS must leave the frame balanced: a call into a no-return helper (an injected
+        // bounds / null / cast check's raise) leaves from the middle of the function with its frame still allocated, and reached
+        // the exit with e.g. -0x30 - the warning then made the whole method a marker (~250 the game runs, Unity 2019.4 ARM64)
+        // A raise is lifted as a call followed by a Return too, so the rule is: warn only when NO returning path is balanced - a
+        // real stack-tracking error unbalances the normal return as well; a no-return raise leaves early beside a balanced one.
+        var returning = graph.ExitBlock.Predecessors
+            .Where(p => p.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is { OpCode: OpCode.Return or OpCode.IndirectJump }
+                        && analyzer._outGoingState.ContainsKey(p))   // (an indirect tail call - BR x3 after the epilogue - returns too)
+            .Select(p => analyzer._outGoingState[p].Size).ToList();
+        var exitState = analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) ? outDelta.Size : 0;
+        // (gap-stack) a method whose EVERY exit is a no-return raise (`throw new NotSupportedException()` in a coroutine's
+        // IEnumerator.Reset, a NotImplementedException stub: `str x19, [sp, #-0x20]!` ... `bl il2cpp_codegen_raise_exception`, no
+        // ret) never releases its frame, so it has no balanced path to compare with (602 markers at bd159). The check is vacuous
+        // then; the stack tracking is still held to two proofs: every raise happens at the full frame (the deepest depth reached
+        // anywhere in the method - a tracking error that over- or under-shifts shows as a raise at another depth), and every join
+        // agrees on its depth
+        if (returning.Count > 0 && analyzer.AllExitsRaiseAtFullFrame(method, graph))
+            returning = [0];
+        if (returning.Count > 0 ? returning.All(size => size != 0) : exitState != 0)
         {
-            var outText = outDelta.Size < 0 ? "-" + (-outDelta.Size).ToString("X") : outDelta.Size.ToString("X");
+            var size = returning.Count > 0 ? returning[0] : exitState;
+            var outText = size < 0 ? "-" + (-size).ToString("X") : size.ToString("X");
             method.AddWarning($"Method ends with non empty stack ({outText}), the output could be wrong!");
         }
 
         if (method.AppContext.InstructionSet is NewArmV8InstructionSet
-            && graph.Blocks.All(block => block.Predecessors.All(predecessor =>
+            // (BDSP) the synthetic exit block holds no instructions: no-return raise paths reach it with the frame still
+            // allocated, which must not veto the frame aliases of every real block
+            && graph.Blocks.Where(block => block != graph.ExitBlock).All(block => block.Predecessors.All(predecessor =>
                 analyzer._outGoingState[predecessor].Size == analyzer._inComingState[block].Size)))
             Arm64FrameAliasRecovery.Recover(graph, analyzer._instructionState.ToDictionary(
                 pair => pair.Key, pair => pair.Value.Size));
@@ -57,6 +98,41 @@ public class StackAnalyzer
 
         graph.RemoveNops();
         graph.RemoveEmptyBlocks();
+    }
+
+    // (gap-stack) true when the method has exits, every one of them is a block holding only the Return the lifter appended after
+    // a direct call of a positively identified no-return raiser (il2cpp_codegen_raise_exception, vm::Exception::Raise, the
+    // key-function `raiser:` list), each such raise happens at the deepest stack depth the method reaches (its full frame, below
+    // zero), and every block's predecessors agree on its incoming depth
+    private bool AllExitsRaiseAtFullFrame(MethodAnalysisContext method, ISILControlFlowGraph graph)
+    {
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        var raisers = new HashSet<ulong>(keys.KnownRaisers) { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise,
+            keys.il2cpp_codegen_raise_exception };
+        raisers.Remove(0);
+        if (raisers.Count == 0 || _instructionState.Count == 0) return false;
+
+        var frame = _instructionState.Values.Min(state => state.Size);
+        if (frame >= 0) return false;
+
+        var exits = graph.ExitBlock.Predecessors;
+        if (exits.Count == 0) return false;
+        foreach (var exit in exits)
+        {
+            if (exit.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList() is not [{ OpCode: OpCode.Return }]
+                || exit.Predecessors.Count == 0) return false;
+            foreach (var raising in exit.Predecessors)
+            {
+                if (raising.Instructions.LastOrDefault(i => i.OpCode != OpCode.Nop) is not { OpCode: OpCode.Call or OpCode.CallVoid } call
+                    || call.Operands.FirstOrDefault() is not Immediate { Value: var target } || !raisers.Contains((ulong)target)
+                    || !_instructionState.TryGetValue(call, out var atCall) || atCall.Size != frame
+                    || !_outGoingState.TryGetValue(raising, out var after) || after.Size != frame) return false;
+            }
+        }
+
+        return graph.Blocks.Where(block => block != graph.ExitBlock && _inComingState.ContainsKey(block)).All(block =>
+            block.Predecessors.All(predecessor => !_outGoingState.TryGetValue(predecessor, out var state)
+                                                  || state.Size == _inComingState[block].Size));
     }
 
     // consider mov [reg], [stack pointer]
@@ -195,6 +271,8 @@ public class StackAnalyzer
                 // Already visited
                 if (_inComingState.TryGetValue(successor, out var existingState))
                 {
+                    // (upstream PR #628's monotone rule was tried 2026-11-30 and reverted: this fork keeps depth as a NEGATIVE
+                    // offset and legitimately joins in-frame and post-epilogue paths - 1,709 methods were refused)
                     if (existingState.Size != currentState.Size)
                     {
                         _inComingState[successor] = currentState.Copy();
@@ -239,6 +317,20 @@ public class StackAnalyzer
                 method.ParameterOperands[i] = new Register(null, NameForSlot(offset));
         }
     }
+
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, System.Runtime.CompilerServices.StrongBox<int>> CallDepth = new();
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Instruction, Instruction> OutgoingStores = new();
+
+    internal static bool IsHeldOutgoingStore(Instruction instruction) => OutgoingStores.TryGetValue(instruction, out _);
+
+    internal static void ReleaseOutgoingStores(ISILControlFlowGraph graph)
+    {
+        foreach (var instruction in graph.Instructions) OutgoingStores.Remove(instruction);
+    }
+
+    // the slot name of `[sp + offset]` at a call whose stack depth was recorded
+    internal static string? OutgoingSlotName(Instruction call, long offset)
+        => CallDepth.TryGetValue(call, out var depth) ? NameForSlot(new StackOffset((int)(depth.Value + offset))) : null;
 
     private static string NameForSlot(StackOffset offset) => offset.Offset < 0 ? $"stack_-{-offset.Offset:X}" : $"stack_{offset.Offset:X}";
 }

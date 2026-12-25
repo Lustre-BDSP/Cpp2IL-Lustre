@@ -35,9 +35,18 @@ public static class DeadCodeEliminator
             {
                 foreach (var instruction in block.Instructions)
                 {
-                    if (!IsRemovable(instruction.OpCode))
+                    // (2026-12-04 gap-boot) MixedWidthStackLoadRecovery's own down-shift of a straddling frame read (mixed_down_N) is
+                    // as pure as its up-shift and or: dead, it went with them (GetLocationWork's dead frame-shuffle lanes kept their
+                    // heap loads alive). Other logical right shifts stay roots here: array recovery reads some of them
+                    // (BallDecoWork.CopyCapsuleData lost its element access when every dead one went)
+                    if (!IsRemovable(instruction.OpCode)
+                        && !(instruction is { OpCode: OpCode.ShiftRightUnsigned, Destination: LocalVariable { Register.Name: var shifted } }
+                             && shifted.StartsWith("mixed_down_", System.StringComparison.Ordinal)))
                         continue;
                     if (HasManagedReadOrArithmeticEffect(instruction))
+                        continue;
+                    // (gap-dispatch) an indirect call's outgoing stack argument, held until interface recovery has read it
+                    if (StackAnalyzer.IsHeldOutgoingStore(instruction))
                         continue;
 
                     // Only definitions of a register local are candidates. Stores have a memory or
@@ -64,7 +73,16 @@ public static class DeadCodeEliminator
     internal static bool HasManagedReadOrArithmeticEffect(Instruction instruction)
     {
         if(instruction.OpCode is OpCode.Divide or OpCode.Modulo)return true;
-        if(instruction is not {OpCode:OpCode.Move,Operands:[_,var source]})return false;
+        // (gap-classmeta r7) a numeric conversion (never checked: conv.*, not conv.ovf.*) reads its source like a move
+        IOperand source;
+        if(instruction is {OpCode:OpCode.Move,Operands:[_,var moved]})source=moved;
+        else if(instruction is {OpCode:OpCode.NumericConvert,Operands:[_,_,_,var converted]})source=converted;
+        else return false;
+        // (gap-classmeta r7) an instance field of a struct VALUE local (ldloca; ldfld) cannot throw: the packed halves of a
+        // returned pair (Guid._d.._k of NewGuid() / get_Guid()) left dead once the pair is used whole - reads of BCL private
+        // fields the player without access checks rejects
+        if(source is FieldReference {Field.IsStatic:false,Local.Type:{IsValueType:true} valueType}
+            && valueType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext))return false;
         if(source is ArrayLength or ArrayAccess or AddressOf {Target:ArrayAccess})return true;
         if(source is AddressOf {Target:FieldReference addressField}
             && (addressField.Field.BackingData!=null || addressField.Field.DeclaringType is InjectedTypeAnalysisContext))return true;
@@ -79,24 +97,40 @@ public static class DeadCodeEliminator
     // memory/field reads, division, allocation and unknown operands remain roots.
     private static void RemoveUnobservableCycles(ISILControlFlowGraph cfg)
     {
-        var producers = new Dictionary<LocalVariable, List<Instruction>>();
+        // (BDSP 2026-12-02) a local's producers as one instruction or (rarely, after SSA) a list, and the used locals through a
+        // reused buffer: the same marking with far fewer allocations (dead-code elimination ran ~10 times per method and was
+        // ~10% of the generator's allocations)
+        var producers = new Dictionary<LocalVariable, object>();
         var instructions = cfg.Instructions;
         foreach (var instruction in instructions)
             if (instruction.Destination is LocalVariable local)
             {
-                if (!producers.TryGetValue(local, out var definitions)) producers[local] = definitions = [];
-                definitions.Add(instruction);
+                if (!producers.TryGetValue(local, out var definitions)) producers[local] = instruction;
+                else if (definitions is List<Instruction> list) list.Add(instruction);
+                else producers[local] = new List<Instruction> { (Instruction)definitions, instruction };
             }
         // Instruction deliberately uses object identity, not structural equality.
         var live = new HashSet<Instruction>();
         var pending = new Queue<Instruction>();
         foreach (var instruction in instructions)
             if (!IsCyclePure(instruction) && live.Add(instruction)) pending.Enqueue(instruction);
+        var used = UsedBuffer;
         while (pending.Count > 0)
-            foreach (var local in UsedLocals(pending.Dequeue()))
+        {
+            used.Clear();
+            CollectUsedLocals(pending.Dequeue(), used);
+            foreach (var local in used)
                 if (producers.TryGetValue(local, out var definitions))
-                    foreach (var definition in definitions)
-                        if (live.Add(definition)) pending.Enqueue(definition);
+                {
+                    if (definitions is List<Instruction> list)
+                    {
+                        foreach (var definition in list)
+                            if (live.Add(definition)) pending.Enqueue(definition);
+                    }
+                    else if (live.Add((Instruction)definitions)) pending.Enqueue((Instruction)definitions);
+                }
+        }
+        used.Clear();   // (gen-mem) the thread's buffer must not keep this method's locals (and through their types the model) alive
         foreach (var instruction in instructions)
             if (IsCyclePure(instruction) && !live.Contains(instruction))
             {
@@ -107,7 +141,7 @@ public static class DeadCodeEliminator
 
     private static bool IsCyclePure(Instruction instruction)
     {
-        if (instruction.Destination is not LocalVariable || !IsRemovable(instruction.OpCode)
+        if (instruction.Destination is not LocalVariable || !IsRemovable(instruction.OpCode) || StackAnalyzer.IsHeldOutgoingStore(instruction)
             || instruction.OpCode is OpCode.Divide or OpCode.Modulo) return false;
         foreach (var operand in instruction.Operands)
             if (operand is not (LocalVariable or Immediate or FloatLiteral or DoubleLiteral or StringLiteral)) return false;
@@ -118,10 +152,16 @@ public static class DeadCodeEliminator
     {
         var counts = new Dictionary<LocalVariable, int>();
 
+        var buffer = UsedBuffer;
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
-                foreach (var used in UsedLocals(instruction))
+            {
+                buffer.Clear();
+                CollectUsedLocals(instruction, buffer);
+                foreach (var used in buffer)
                     counts[used] = counts.TryGetValue(used, out var c) ? c + 1 : 1;
+            }
+        buffer.Clear();   // (gen-mem) see above
 
         return counts;
     }
@@ -150,7 +190,7 @@ public static class DeadCodeEliminator
                     break;
                 // A static field access doesn't read the storage pointer it was resolved from, so that
                 // pointer (and the class load feeding it) is free to die.
-                case FieldReference { Field.IsStatic: false, Local: { } fieldLocal }:
+                case FieldReference { RequiresReceiver: true, Local: { } fieldLocal }:
                     yield return fieldLocal;
                     break;
                 // Handing out a slot's address is a read of it as far as we can tell, whatever the callee then does with it.
@@ -170,6 +210,68 @@ public static class DeadCodeEliminator
                     break;
                 case ArrayLength { Array: { } lengthArray }:
                     yield return lengthArray;
+                    break;
+                // (BDSP fork) the composite operands of the late passes read their parts
+                case PointerAccess pointerAccess:
+                    yield return pointerAccess.Base;
+                    if (pointerAccess.Index is LocalVariable pointerIndex) yield return pointerIndex;
+                    break;
+                case ConstantTable { Index: LocalVariable tableIndex }:
+                    yield return tableIndex;
+                    break;
+            }
+        }
+    }
+
+    [System.ThreadStatic] private static List<LocalVariable>? _usedBuffer;
+    private static List<LocalVariable> UsedBuffer => _usedBuffer ??= new List<LocalVariable>(8);
+    // (gen-mem) the buffer is emptied after each use; one that grew for a huge method is not kept on the thread
+    internal static void ResetThread()
+    {
+        if (_usedBuffer is { Capacity: > 1024 }) _usedBuffer = null;
+    }
+
+    /// <summary>UsedLocals(instruction), in the same order, into a list (no iterator per instruction).</summary>
+    private static void CollectUsedLocals(Instruction instruction, List<LocalVariable> into)
+    {
+        var destination = instruction.Destination as LocalVariable;
+        foreach (var operand in instruction.Operands)
+        {
+            switch (operand)
+            {
+                case LocalVariable local when !ReferenceEquals(local, destination):
+                    into.Add(local);
+                    break;
+                case MemoryOperand memory:
+                    if (memory.Base is LocalVariable baseLocal) into.Add(baseLocal);
+                    if (memory.Index is LocalVariable indexLocal) into.Add(indexLocal);
+                    break;
+                case FieldReference { RequiresReceiver: true, Local: { } fieldLocal }:
+                    into.Add(fieldLocal);
+                    break;
+                case AddressOf { Target: LocalVariable addressed }:
+                    into.Add(addressed);
+                    break;
+                case AddressOf { Target: FieldReference fieldAddress } when fieldAddress.RequiresReceiver:
+                    into.Add(fieldAddress.Local);
+                    break;
+                case AddressOf { Target: ArrayAccess addressedElement }:
+                    into.Add(addressedElement.Array);
+                    if (addressedElement.Index is LocalVariable addressedIndex) into.Add(addressedIndex);
+                    break;
+                case ArrayAccess access:
+                    into.Add(access.Array);
+                    if (access.Index is LocalVariable accessIndex) into.Add(accessIndex);
+                    break;
+                case ArrayLength { Array: { } lengthArray }:
+                    into.Add(lengthArray);
+                    break;
+                case PointerAccess pointerAccess:
+                    into.Add(pointerAccess.Base);
+                    if (pointerAccess.Index is LocalVariable pointerIndex) into.Add(pointerIndex);
+                    break;
+                case ConstantTable { Index: LocalVariable tableIndex }:
+                    into.Add(tableIndex);
                     break;
             }
         }
@@ -194,7 +296,8 @@ public static class DeadCodeEliminator
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                 or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
-                or OpCode.Not or OpCode.Negate or OpCode.Absolute=> true,
+                or OpCode.Not or OpCode.Negate or OpCode.Absolute
+                or OpCode.NumericConvert => true,
             >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => true,
             _ => false
         };

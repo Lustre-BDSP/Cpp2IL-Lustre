@@ -16,7 +16,9 @@ public static class GenericInstanceFieldLayout
     public static FieldAnalysisContext? FindInheritedFieldAtOffset(TypeAnalysisContext owner, long targetOffset, int nativeWidth = 0)
     {
         if(targetOffset<0 || targetOffset>int.MaxValue || nativeWidth<0)return null;
-        var matches=InheritedFields(owner)?.Where(f=>f.Offset==targetOffset
+        // (gap-eh r4) an open receiver (`this` of a generic class's own method): fields typed by a class-constrained parameter
+        // or by any reference type are pointer storage in every instantiation - the layout is the same for all of them
+        var matches=InheritedFields(owner,allowOpenReferenceFields:owner.HasAnyGenericParameters())?.Where(f=>f.Offset==targetOffset
             && (nativeWidth==0 || nativeWidth==f.Size)).ToArray();
         return matches is {Length:1}?matches[0].Field:null;
     }
@@ -56,6 +58,7 @@ public static class GenericInstanceFieldLayout
                 FieldAnalysisContext field = generic == null ? original : new ConcreteGenericFieldAnalysisContext(original, generic);
                 if (field.FieldType.HasAnyGenericParameters()
                         && !(allowOpenReferenceFields && ConstrainedReferenceFieldLayout.IsReferenceStorage(field.FieldType))
+                        && !IsParameterFreeEnumStorage(field.FieldType)
                     || GetSizeAndAlignment(field.FieldType, pointerSize) is not { } layout)
                     return null;
                 var aligned = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
@@ -65,6 +68,11 @@ public static class GenericInstanceFieldLayout
                 result.Add(new(field,offset,layout.Size));
                 end = offset + layout.Size;
             }
+            // (gap-battleui) a non-generic level's fields sit at metadata offsets; the storage computed for them must also end
+            // inside the binary's instance size (proof for a closed generic struct field laid out above)
+            if (generic == null && definition.Definition?.RawSizes is { instance_size: > 0 } plain
+                && end > plain.instance_size)
+                return null;
         }
         return result;
     }
@@ -102,6 +110,10 @@ public static class GenericInstanceFieldLayout
     private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
         => GetSizeAndAlignment(fieldType, pointerSize, new HashSet<TypeAnalysisContext>());
 
+    // (gap-classmeta) the same storage rule for a static field of a generic instance (GenericStaticFieldLayout)
+    internal static (long Size, long Alignment)? SizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+        => GetSizeAndAlignment(fieldType, pointerSize);
+
     private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize,
         HashSet<TypeAnalysisContext> active)
     {
@@ -110,6 +122,12 @@ public static class GenericInstanceFieldLayout
 
         if (fieldType.IsEnumType && fieldType.Fields.FirstOrDefault(f => !f.IsStatic) is { } underlying)
             return GetSizeAndAlignment(underlying.FieldType, pointerSize);
+        // (BDSP fork) an enum nested in a generic class is itself generic in metadata (BattleViewPlayable<T>.StateType is
+        // StateType<T>): its storage is the definition's value__, which no type argument touches
+        if (fieldType is GenericInstanceTypeAnalysisContext { GenericType: { IsEnumType: true } enumDefinition }
+            && enumDefinition.Fields.FirstOrDefault(f => !f.IsStatic) is { } genericUnderlying
+            && !genericUnderlying.FieldType.HasAnyGenericParameters())
+            return GetSizeAndAlignment(genericUnderlying.FieldType, pointerSize);
 
         (long Size, long Alignment)? primitive = fieldType.FullName switch
         {
@@ -121,6 +139,12 @@ public static class GenericInstanceFieldLayout
             _ => null
         };
         if (primitive != null) return primitive;
+        // (gap-battleui) a closed generic struct (Nullable<BTLV_WAZA_INFO>, a field of BUIWazaButton under its generic base
+        // BUIButtonBase<BUIWazaButton>): IL2CPP lays it out field by field in declaration order; the definition's metadata offsets
+        // are all 0, so the instantiation is laid out from its substituted field types (every leaf closed, default packing)
+        if (fieldType is GenericInstanceTypeAnalysisContext && !fieldType.HasAnyGenericParameters()
+            && ClosedGenericValueLayout.StorageLayout(fieldType, pointerSize) is { } closedValue)
+            return closedValue;
 
         // Derive storage only from a closed, default-packed sequential metadata
         // layout. Validate every offset and the complete unboxed size; neither
@@ -128,32 +152,60 @@ public static class GenericInstanceFieldLayout
         var definition = fieldType.Definition;
         if (definition == null || fieldType.HasAnyGenericParameters()
             || (fieldType.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout
-            || !definition.PackingSizeIsDefault && definition.PackingSize!=0
-            || definition.SpecifiedPackingSize != 0 || active.Count >= 16 || !active.Add(fieldType))
+            || active.Count >= 16)
+            return null;
+        // (gap-eh r4) a specified Pack only caps each field's alignment (DPData.DigPos: Pack = 4 over two shorts changes nothing);
+        // the metadata offsets below are still checked one by one, and the complete size against the native unboxed size
+        long pack = !definition.PackingSizeIsDefault && definition.PackingSize != 0 ? definition.PackingSize
+            : definition.SpecifiedPackingSize != 0 ? definition.SpecifiedPackingSize : 0;
+        if (!definition.PackingSizeIsDefault && definition.PackingSize != 0 && definition.SpecifiedPackingSize != 0
+            && definition.PackingSize != definition.SpecifiedPackingSize || !active.Add(fieldType))
             return null;
         try
         {
-            long end = 0, alignment = 1;
             var fields = fieldType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
-            if (fields.Length == 0) return null;
-            foreach (var field in fields)
+            var native = TypeSizes.UnboxedSize(fieldType, pointerSize);
+            // (gap-g1) a struct with no instance fields is one byte of storage, alignment 1 (IL2CPP pads it to a byte; the
+            // binary's instance size says so): ANetData<BattleMatchingBaseData>.data, so fromStationIndex sits at 0x14
+            if (fields.Length == 0) return native == 1 ? (1, 1) : null;
+            (long Size, long Alignment)? Lay(long packing)
             {
-                if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } layout)
-                    return null;
-                var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
-                if (field.Offset != offset || offset > int.MaxValue - layout.Size) return null;
-                end = offset + layout.Size;
-                alignment = System.Math.Max(alignment, layout.Alignment);
+                long end = 0, alignment = 1;
+                foreach (var field in fields)
+                {
+                    if (GetSizeAndAlignment(field.FieldType, pointerSize, active) is not { } natural)
+                        return null;
+                    var layout = packing > 0 && natural.Alignment > packing ? (natural.Size, Alignment: packing) : natural;
+                    var offset = (end + layout.Alignment - 1) & ~(layout.Alignment - 1);
+                    if (field.Offset != offset || offset > int.MaxValue - layout.Size) return null;
+                    end = offset + layout.Size;
+                    alignment = System.Math.Max(alignment, layout.Alignment);
+                }
+                var size = (end + alignment - 1) & ~(alignment - 1);
+                // Explicit sequential Size is not uncertainty when ALL offsets,
+                // natural footprint and native unboxed size independently agree.
+                // Extra declared padding remains unsupported rather than guessed.
+                // (gap-memory r13) definition.Size is the metadata's native_size, the MARSHALLED size (a bool marshals as 4
+                // bytes, a ByValArray as its elements: DigAttackData {Vector2; bool} with Pack = 1 is 9 bytes, native_size 12),
+                // and the class-size-default bit is clear for a Pack-only [StructLayout] too, so neither states the managed
+                // layout. The native unboxed size (the binary's instance_size) does - an explicit Size's padding is in it - so
+                // it alone is the size evidence.
+                return CompleteValueSizeAgrees(0, size, native) ? (size, alignment) : null;
             }
-            var size = (end + alignment - 1) & ~(alignment - 1);
-            // Explicit sequential Size is not uncertainty when ALL offsets,
-            // natural footprint and native unboxed size independently agree.
-            // Extra declared padding remains unsupported rather than guessed.
-            return CompleteValueSizeAgrees(definition.Size,size,TypeSizes.UnboxedSize(fieldType,pointerSize))
-                ? (size, alignment) : null;
+            // (gap-memory r13) a Pack over a struct holding a managed reference is not applied to its storage (the runtime
+            // keeps references pointer-aligned: NetPlayerName {string; byte; byte} with Pack = 1 is 16 bytes, not 10) - the
+            // natural layout, again checked field by field against the metadata offsets and against the native size
+            return Lay(pack) ?? (pack > 0 && fields.Any(f => !f.FieldType.IsValueType && f.FieldType is not PointerTypeAnalysisContext) ? Lay(0) : null);
         }
         finally { active.Remove(fieldType); }
     }
+
+    // (gap-classmeta) an enum nested in a generic class is itself generic in metadata (BUIButtonBase<T>.StateType is
+    // StateType<T>), but its storage is the definition's value__, which no type argument touches
+    private static bool IsParameterFreeEnumStorage(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext { GenericType: { IsEnumType: true } enumDefinition }
+            && enumDefinition.Fields.Where(f => !f.IsStatic).ToArray() is [var underlying]
+            && !underlying.FieldType.HasAnyGenericParameters() && TypeSizes.IsScalarValueType(underlying.FieldType);
 
     internal static bool CompleteValueSizeAgrees(long declared,long computed,long native)
         => computed>0 && native==computed && (declared is 0 or -1 || declared==computed);

@@ -54,6 +54,28 @@ public abstract class BaseKeyFunctionAddresses
 
     public ulong AddrPInvokeLookup; //TODO Re-find this and fix name
 
+    // (BDSP fork) P/Invoke string marshalling, inlined into callers of a P/Invoke along with its wrapper. Never exported; named via
+    // CPP2IL_KEY_FUNCTIONS. il2cpp_codegen_marshal_string(String*) -> char* = PlatformInvoke::MarshalCSharpStringToCppString
+    // (null -> null, UTF-16 -> UTF-8, MarshalAlloc::Allocate(len + 1), strcpy); il2cpp_codegen_marshal_free(void*) = if (p)
+    // MarshalAlloc::Free(p). PInvokeStringMarshalRecovery folds both away around a call of the P/Invoke itself.
+    public ulong il2cpp_codegen_marshal_string;
+    public ulong il2cpp_codegen_marshal_free;
+
+    // (gap-calls r8) il2cpp_codegen_marshal_delegate(MulticastDelegate*) -> Il2CppMethodPointer = PlatformInvoke::MarshalDelegate
+    // (null -> null; the reverse P/Invoke wrapper's address for the delegate's method): a delegate argument of a P/Invoke. Nothing
+    // is freed afterwards. PInvokeStringMarshalRecovery folds it away around a call of the P/Invoke itself.
+    public ulong il2cpp_codegen_marshal_delegate;
+
+    // (gap-calls) il2cpp_codegen_type_append_assembly_name_if_necessary(String* typeName, const char* callingAssembly) -> String*
+    // = vm::Type::AppendAssemblyNameIfNecessary: what IL2CPP's il2cpp_codegen_get_type puts in front of Type.GetType(string[, bool])
+    // (t = GetType(qualified); if (t == null) t = GetType(typeName)) - the calling assembly as a lookup hint. Folded to the type
+    // name itself: CoreCLR's Type.GetType(string) searches the calling assembly on its own.
+    public ulong il2cpp_codegen_type_append_assembly_name;
+
+    // (gap-calls r3) il2cpp_codegen_md_array_new? = GenArrayNew(Il2CppClass* arrayClass, il2cpp_array_size_t* lengths) -> Array*:
+    // `new T[a, b]` (BDSP 0x2AFB10: mov x2, xzr; b Array::NewFull(klass, lengths, lowerBounds = NULL)). MultiDimensionalArrayRecovery.
+    public ulong il2cpp_codegen_md_array_new;
+
     public IEnumerable<KeyValuePair<string, ulong>> Pairs => resolvedAddressMap;
 
     protected ApplicationAnalysisContext _appContext = null!; //Always initialized before used
@@ -79,6 +101,8 @@ public abstract class BaseKeyFunctionAddresses
 
     public virtual void Find(ApplicationAnalysisContext applicationAnalysisContext)
     {
+        // (BDSP fork) the type-test passes read Il2CppClass::typeHierarchyDepth from the verified profile's layout
+        Analysis.RuntimeMetadataLayout.HierarchyDepth = applicationAnalysisContext.UnityVersion.Major == 2019 ? 0x128 : 0x120;
         _appContext = applicationAnalysisContext;
         Init(applicationAnalysisContext);
 
@@ -124,8 +148,79 @@ public abstract class BaseKeyFunctionAddresses
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+        ApplyOverrides();
         InitializeResolvedAddresses();
     }
+
+    // CPP2IL_KEY_FUNCTIONS=<file>: "fieldName=0xADDRESS" lines (# comments) for binaries whose il2cpp API is not exported - e.g.
+    // Nintendo Switch NSOs, where every lookup above that starts from an export finds nothing and every codegen helper call
+    // stays unresolved. Applied after the search, so they win over (and survive) it.
+    public readonly System.Collections.Generic.Dictionary<ulong, string> ExceptionHelperOverrides = new();
+    // (BDSP fork) "raiser:0xADDRESS=1": a helper verified by hand never to return (it raises) - e.g. bl Raise; udf
+    public readonly HashSet<ulong> KnownRaisers = new();
+
+    // (BDSP fork) key functions the user's CPP2IL_KEY_FUNCTIONS file named: identified by hand for this binary, so a pass that
+    // otherwise proves a helper by hashing its body (bodies differ per toolchain) may take the override as that proof
+    public readonly HashSet<string> Overridden = new();
+
+    private void ApplyOverrides()
+    {
+        var path = Cpp2IL.Core.Api.GeneratorProfile.KeyFunctions;
+        if (string.IsNullOrEmpty(path))
+            return;
+        foreach (var raw in System.IO.File.ReadAllLines(path))
+        {
+            var line = raw.Split('#')[0].Trim();
+            var eq = line.IndexOf('=');
+            if (eq <= 0)
+                continue;
+            var name = line[..eq].Trim();
+            var value = line[(eq + 1)..].Trim();
+            // "exception:0xADDRESS=Namespace.Type": a runtime helper that builds that exception for the caller to raise (an injected
+            // bounds or null check) whose native shape ThrowHelperRecovery does not recognise in this binary
+            if (name.StartsWith("raiser:", System.StringComparison.Ordinal))
+            {
+                var raiserAt = name["raiser:".Length..].Trim();
+                KnownRaisers.Add(raiserAt.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase) ? System.Convert.ToUInt64(raiserAt[2..], 16) : System.Convert.ToUInt64(raiserAt));
+                continue;
+            }
+            if (name.StartsWith("exception:", System.StringComparison.Ordinal))
+            {
+                var at = name["exception:".Length..].Trim();
+                ExceptionHelperOverrides[at.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase) ? System.Convert.ToUInt64(at[2..], 16) : System.Convert.ToUInt64(at)] = value;
+                Logger.InfoNewline($"Exception helper override: {at} -> {value}", "KFA");
+                continue;
+            }
+            var field = GetType().GetField(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            if (field == null || field.FieldType != typeof(ulong))
+            {
+                Logger.WarnNewline($"Key function override: no field {name}", "KFA");
+                continue;
+            }
+            var address = value.StartsWith("0x", System.StringComparison.OrdinalIgnoreCase)
+                ? System.Convert.ToUInt64(value[2..], 16) : System.Convert.ToUInt64(value);
+            field.SetValue(this, address);
+            Overridden.Add(name);
+            Logger.InfoNewline($"Key function override: {name} = 0x{address:X}", "KFA");
+        }
+        // (sp-gaps 2026-12-12) the helpers only a key file can name (no search finds them): one the file leaves out turns its passes
+        // off without any other sign. Shining Pearl's file, derived from Diamond's before these five were added, lacked them all:
+        // every P/Invoke wrapper that marshals a string, array or delegate stayed "Method not found" (nn.hid.Npad.SetSupportedIdType,
+        // 95 AkSoundEngine methods, MessageStudio, PlayReport), `new T[a, b]` and Type.GetType's assembly hint too. Say so.
+        foreach (var (name, passes) in FileOnlyKeyFunctions)
+            if ((ulong)GetType().GetField(name)!.GetValue(this)! == 0)
+                Logger.WarnNewline($"Key function file {path} does not name {name}: {passes} stay unresolved", "KFA");
+    }
+
+    // (sp-gaps) the key functions only CPP2IL_KEY_FUNCTIONS names, and what is left unresolved without each
+    private static readonly (string Name, string Passes)[] FileOnlyKeyFunctions =
+    [
+        (nameof(il2cpp_codegen_marshal_string), "P/Invoke wrappers that marshal strings, arrays or delegates (PInvokeStringMarshalRecovery)"),
+        (nameof(il2cpp_codegen_marshal_free), "P/Invoke wrappers that marshal strings, arrays or delegates (PInvokeStringMarshalRecovery)"),
+        (nameof(il2cpp_codegen_marshal_delegate), "P/Invoke wrappers with a delegate argument"),
+        (nameof(il2cpp_codegen_type_append_assembly_name), "Type.GetType calls with IL2CPP's assembly-name hint"),
+        (nameof(il2cpp_codegen_md_array_new), "multi-dimensional array allocations (MultiDimensionalArrayRecovery)"),
+    ];
 
     protected void TryGetInitMetadataFromException()
     {
@@ -381,6 +476,12 @@ public abstract class BaseKeyFunctionAddresses
         AddResolved(il2cpp_codegen_write_barrier);
 
         AddResolved(AddrPInvokeLookup);
+
+        AddResolved(il2cpp_codegen_marshal_string);
+        AddResolved(il2cpp_codegen_marshal_free);
+        AddResolved(il2cpp_codegen_marshal_delegate);
+        AddResolved(il2cpp_codegen_type_append_assembly_name);
+        AddResolved(il2cpp_codegen_md_array_new);
 
         void AddResolved(ulong address, [CallerArgumentExpression(nameof(address))] string name = "")
         {

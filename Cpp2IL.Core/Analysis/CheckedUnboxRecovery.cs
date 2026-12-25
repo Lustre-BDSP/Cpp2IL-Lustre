@@ -24,11 +24,26 @@ public static class CheckedUnboxRecovery
     private const string ImageHash = "1a5b36ef24266d5911158725cf70b03ca88961505da606ff0455e0ef83c524d1";
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Images = new();
 
+    // (BDSP fork) Passes whose proofs read only the binary itself (FDE bytes, metadata layout) - no helper address,
+    // no evidence file of the author's image - also run on BDSP 1.3.0 (identified by its global-metadata SHA-256: Brilliant
+    // Diamond or Shining Pearl, the same code base built twice). Address-pinned passes keep Supports() (the author's image only).
+    private static readonly string[] BdspMetadataHashes =
+    {
+        "84cae9bc2393ecd1f916663d79e1ed81fe394ee451d183a5db0627143b5fa5e2", // Brilliant Diamond 1.3.0
+        "118347e81e6ff3924f99383ff5bd08841e0300d74b1ebd9351b3fb05c546ff3c", // Shining Pearl 1.3.0
+    };
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, Lazy<bool>> Bdsp = new();
+    internal static bool IsBdsp(ApplicationAnalysisContext app)
+        => Bdsp.GetValue(app, owner => new Lazy<bool>(() => owner.Metadata.BaseStream is System.IO.MemoryStream metadata
+            && BdspMetadataHashes.Contains(Convert.ToHexString(Cpp2IL.Core.Utils.ManagedSha256.HashData(metadata.ToArray())), StringComparer.OrdinalIgnoreCase))).Value;
+    internal static bool SupportsBinaryAgnostic(ApplicationAnalysisContext app)
+        => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8 && (Supports(app) || IsBdsp(app));
+
     internal static bool Supports(ApplicationAnalysisContext app)
         => app.InstructionSet is NewArmV8InstructionSet && app.Binary.PointerSizeBytes == 8
             && Images.GetValue(app, owner => new Lazy<bool>(() =>
             {
-                using var sha = SHA256.Create();
+                using var sha = Cpp2IL.Core.Utils.ManagedSha256.Create();
                 var hash = sha.ComputeHash(owner.Binary.GetRawBinaryContent().ToArray());
                 return string.Concat(hash.Select(b => b.ToString("x2"))) == ImageHash;
             })).Value;

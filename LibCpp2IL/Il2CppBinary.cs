@@ -28,6 +28,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     private Il2CppMetadataRegistration _metadataRegistration = null!;
     private Il2CppCodeRegistration _codeRegistration = null!;
+    // (BDSP fork) interop data (marshal functions per type) and other raw code-registration tables
+    public Il2CppCodeRegistration CodeRegistration => _codeRegistration;
 
     private ulong[] _methodPointers = [];
 
@@ -61,6 +63,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     /// Can be overriden if, like the wasm format, your data has to be unpacked and you need to use a different reader
     /// </summary>
     public virtual ClassReadingBinaryReader Reader => this;
+
+    protected override bool NUintReadsOwnStream => ReferenceEquals(Reader, this);
 
     public sealed override float MetadataVersion =>
         _context?.Metadata.MetadataVersion ?? 0;

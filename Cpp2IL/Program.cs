@@ -602,6 +602,8 @@ internal static class Program
 
     public static int Main(string[] args)
     {
+        Cpp2IL.Core.Utils.StageClock.Start();
+        LibCpp2IL.LibCpp2IlMain.StageHook = Cpp2IL.Core.Utils.StageClock.Mark;
         Console.WriteLine("===Cpp2IL by Samboy063===");
         Console.WriteLine("A Tool to Reverse Unity's \"il2cpp\" Build Process.");
         Console.WriteLine($"Version {Cpp2IlVersionString}\n");
@@ -662,7 +664,9 @@ internal static class Program
             }
         }
 
-        GCSettings.LatencyMode = runtimeArgs.LowMemoryMode ? GCLatencyMode.Interactive : GCLatencyMode.SustainedLowLatency;
+        // (BDSP fork) a GC timing hint only; Mono (the Android runtime packs) throws PlatformNotSupportedException for it
+        try { GCSettings.LatencyMode = runtimeArgs.LowMemoryMode ? GCLatencyMode.Interactive : GCLatencyMode.SustainedLowLatency; }
+        catch (PlatformNotSupportedException) { }
 
         if (runtimeArgs.WasmFrameworkJsFile != null)
             try
@@ -681,6 +685,7 @@ internal static class Program
             LibCpp2IlBinaryRegistry.WasmRemappedDynCallFunctions = null;
 
         Cpp2IlApi.InitializeLibCpp2Il(runtimeArgs.PathToAssembly, runtimeArgs.PathToMetadata, runtimeArgs.UnityVersion);
+        Cpp2IL.Core.Utils.StageClock.Mark("load binary, metadata, model");
 
         if (runtimeArgs.LowMemoryMode)
             GC.Collect();
@@ -693,10 +698,12 @@ internal static class Program
         var layers = runtimeArgs.ProcessingLayersToRun.Clone();
         RunProcessingLayers(runtimeArgs, processingLayer => processingLayer.PreProcess(Cpp2IlApi.CurrentAppContext, layers));
         runtimeArgs.ProcessingLayersToRun = layers;
+        Cpp2IL.Core.Utils.StageClock.Mark("pre-process layers");
 
         //Run processing layers
         Logger.InfoNewline("Invoking processing layers...");
         RunProcessingLayers(runtimeArgs, processingLayer => processingLayer.Process(Cpp2IlApi.CurrentAppContext));
+        Cpp2IL.Core.Utils.StageClock.Mark("processing layers");
 
         var outputStart = DateTime.Now;
 
@@ -709,6 +716,7 @@ internal static class Program
                 Logger.InfoNewline($"Outputting as {format.OutputFormatName} to {runtimeArgs.OutputRootDirectory}...");
                 format.DoOutput(Cpp2IlApi.CurrentAppContext, runtimeArgs.OutputRootDirectory);
                 Logger.InfoNewline($"Finished outputting in {(DateTime.Now - outputStart).TotalMilliseconds}ms");
+                Cpp2IL.Core.Utils.StageClock.Mark("write output");
             }
         }
         else
