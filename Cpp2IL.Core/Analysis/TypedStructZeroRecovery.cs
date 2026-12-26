@@ -17,10 +17,11 @@ public static class TypedStructZeroRecovery
     public static int Run(MethodAnalysisContext method)
     {
         var count = 0;
-        var roots = new List<(Instruction Instruction, Block Block, long Offset, long Size)>();
+        var roots = new List<(int At, Block Block, long Offset, long Size)>();      // (no instruction moves in here: the place found once stays)
         foreach (var block in method.ControlFlowGraph!.Blocks)
-        foreach (var instruction in block.Instructions)
+        for (var at = 0; at < block.Instructions.Count; at++)
         {
+            var instruction = block.Instructions[at];
             if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable { Type: { } type } root, var source] }
                 || !type.IsValueType || type.HasAnyGenericParameters() || TypeSizes.IsScalarValueType(type))continue;
             var size=type is GenericInstanceTypeAnalysisContext
@@ -28,7 +29,7 @@ public static class TypedStructZeroRecovery
                 : TypeSizes.UnboxedSize(type,method.AppContext.Binary.PointerSizeBytes);
             if(source is DefaultStructValue initialized && TrivialConstructorRecovery.SameType(initialized.Type,type))
             {
-                if(size is > 0 and <= 256 && SlotOffset(root,out var at))roots.Add((instruction,block,at,size));
+                if(size is > 0 and <= 256 && SlotOffset(root,out var slotAt))roots.Add((at,block,slotAt,size));
                 continue;
             }
             if(source is not (Immediate {Value:0} or LocalVariable or DefaultStructValue))continue;
@@ -41,9 +42,9 @@ public static class TypedStructZeroRecovery
             // immediate zero; an arbitrary local needs the full zero proof.
             if(instruction.NativeZeroSize<size
                 && (source is not Immediate {Value:0} || instruction.NativeWriteSize!=size)
-                && !(source is Immediate {Value:0} && SplitZeroCovers(block,instruction,root,size)))continue;
+                && !(source is Immediate {Value:0} && SplitZeroCovers(block,at,root,size)))continue;
             instruction.SetOperand(1, new DefaultStructValue(type));
-            if(SlotOffset(root,out var offset))roots.Add((instruction,block,offset,size));
+            if(SlotOffset(root,out var offset))roots.Add((at,block,offset,size));
             count++;
         }
         // The rest of the same zeroing (str xzr to an interior slot) is part of
@@ -51,14 +52,13 @@ public static class TypedStructZeroRecovery
         // later read of the slot although a by-address call (MoveNext(&e))
         // rewrote it - foreach lost its loop variable. Drop the interior zero
         // stores the default value covers, in the same block as the root.
-        foreach (var (rootInstruction, block, offset, size) in roots)
+        foreach (var (at, block, offset, size) in roots)
         {
-            var at = block.Instructions.IndexOf(rootInstruction);
-            for (var k = 0; k < block.Instructions.Count; k++)
+            for (var k = Math.Max(0, at - 8); k < Math.Min(block.Instructions.Count, at + 9); k++)
             {
                 if (k == at || block.Instructions[k] is not { OpCode: OpCode.Move, Operands: [LocalVariable slot, Immediate { Value: 0 }] } zero
                     || !SlotOffset(slot,out var inner) || inner <= offset || inner >= offset + size
-                    || Math.Abs(k - at) > 8 || UsedBetween(block,Math.Min(k,at),Math.Max(k,at),slot.Register.Name))continue;
+                    || UsedBetween(block,Math.Min(k,at),Math.Max(k,at),slot.Register.Name))continue;
                 zero.OpCode = OpCode.Nop; zero.SetOperands();
                 count++;
             }
@@ -68,11 +68,10 @@ public static class TypedStructZeroRecovery
 
     // stp xzr,xzr,[sp,#B]; str xzr,[sp,#B+16] ...: nearby immediate-zero stores in the
     // same block whose native byte ranges together cover the whole [B, B+size).
-    private static bool SplitZeroCovers(Block block,Instruction rootInstruction,LocalVariable root,long size)
+    private static bool SplitZeroCovers(Block block,int at,LocalVariable root,long size)
     {
         if(!SlotOffset(root,out var start))return false;
         var covered=new bool[size];
-        var at=block.Instructions.IndexOf(rootInstruction);
         for(var k=Math.Max(0,at-8);k<Math.Min(block.Instructions.Count,at+9);k++)
         {
             if(block.Instructions[k] is not {OpCode:OpCode.Move,Operands:[LocalVariable slot,Immediate {Value:0}]} zero

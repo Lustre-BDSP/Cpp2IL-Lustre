@@ -20,6 +20,18 @@ public static class PhiMemoryLoadRecovery
         if (method.ControlFlowGraph is not { } cfg) return 0;
         var count = staticOnly ? 0 : CollapseEqualAddressPhis(method, cfg);
         var edgeReads = new HashSet<LocalVariable>();
+        // what writes each local, in the order of the method's instructions: made once, and again only after a read moved
+        Dictionary<LocalVariable, List<Instruction>>? written = null;
+        IReadOnlyList<Instruction> Writes(LocalVariable local)
+        {
+            if (written == null)
+            {
+                written = new(ReferenceEqualityComparer.Instance);
+                foreach (var i in cfg.Instructions)
+                    if (i.Destination is LocalVariable d) { if (!written.TryGetValue(d, out var l)) written[d] = l = new(); l.Add(i); }
+            }
+            return written.TryGetValue(local, out var writes) ? writes : [];
+        }
         foreach (var block in cfg.Blocks.ToArray())
         // (gap-e2e) the next leading read once one has moved onto the edges (EvCmd_DISPLAY_MESSAGE: ShowDisplayMessage(
         // [x8], [x9]) of a shared tail - x8 and x9 each a literal slot on one way in, split[1] / split[0] on the other)
@@ -33,8 +45,7 @@ public static class PhiMemoryLoadRecovery
             {
                 var candidate = block.Instructions[k];
                 if (candidate is { OpCode: OpCode.Move, NativeReadSize: > 0, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0 }] }
-                    && cfg.Instructions.Count(i => ReferenceEquals(i.Destination, b)) == 1
-                    && cfg.Instructions.First(i => ReferenceEquals(i.Destination, b)) is { OpCode: OpCode.Phi } bPhi && block.Instructions.Contains(bPhi))
+                    && Writes(b) is [{ OpCode: OpCode.Phi } bPhi] && block.Instructions.Contains(bPhi))
                 { load = candidate; break; }
                 if (candidate is not { OpCode: OpCode.Move, NativeWriteSize: 0, Operands: [LocalVariable, MemoryOperand or LocalVariable or Immediate] }
                     && candidate.OpCode is not (OpCode.Phi or OpCode.Nop)) break;
@@ -50,12 +61,12 @@ public static class PhiMemoryLoadRecovery
                 Operands: [LocalVariable value, MemoryOperand { Base: LocalVariable pointer, Index: null, Scale: 0 } memory] }
                 || ReferenceEquals(value, pointer) || block.Predecessors.Count < 2
                 || block.Predecessors.Distinct().Count() != block.Predecessors.Count) continue;
-            var definitions = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, pointer)).ToArray();
+            var definitions = Writes(pointer);
             if (staticOnly && !(definitions is [Instruction { OpCode: OpCode.Phi } staticPhi] && StaticStorageRead(cfg, staticPhi, memory))) continue;
             if (definitions is not [Instruction { OpCode: OpCode.Phi } phi]
                 || !block.Instructions.Contains(phi) || phi.Operands.Count != block.Predecessors.Count + 1
                 || phi.Operands.Skip(1).Any(o => o is not LocalVariable || ReferenceEquals(o, pointer))
-                || cfg.Instructions.Count(i => ReferenceEquals(i.Destination, value)) != 1
+                || Writes(value).Count != 1
                 || block.Predecessors.Any(p => (p.Successors.Count != 1 || !ReferenceEquals(p.Successors[0], block)
                         || p.Instructions.LastOrDefault()?.OpCode is OpCode.ConditionalJump) && !StaticStorageRead(cfg, phi, memory)
                     || ReferenceEquals(p, cfg.EntryBlock) || ReferenceEquals(p, cfg.ExitBlock)
@@ -68,9 +79,9 @@ public static class PhiMemoryLoadRecovery
             for (var n = 0; n < block.Predecessors.Count; n++)
             {
                 var input = (LocalVariable)phi.Operands[n + 1]; var predecessor = block.Predecessors[n];
-                var writes = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, input)).ToArray();
-                if (method.ParameterLocals.Contains(input) && writes.Length == 0) continue;
-                if (writes.Length != 1) { valid = false; break; }
+                var writes = Writes(input);
+                if (method.ParameterLocals.Contains(input) && writes.Count == 0) continue;
+                if (writes.Count != 1) { valid = false; break; }
                 var owner = cfg.Blocks.SingleOrDefault(b => b.Instructions.Contains(writes[0]));
                 if (owner == null || !dominance.Dominates(owner, predecessor)) { valid = false; break; }
             }
@@ -79,6 +90,7 @@ public static class PhiMemoryLoadRecovery
             // earlier pass read onto the edges (a chained dereference: navigator.userParam then its as-cast)
             if (pass > 0 && phi.Operands.Skip(1).Any(o => o is LocalVariable l && edgeReads.Contains(l))) continue;
             var inputs = new IOperand[phi.Operands.Count]; inputs[0] = value;
+            written = null;
             for (var n = 0; n < block.Predecessors.Count; n++)
             {
                 var predecessor = block.Predecessors[n];

@@ -124,14 +124,17 @@ public static class InlineClassTestRecovery
         if(!cfg.Instructions.Any(i=>i is {OpCode:OpCode.Move,NativeReadSize:1,
             Operands:[_,MemoryOperand {Addend:var depthAddend}]} && depthAddend==RuntimeMetadataLayout.HierarchyDepth))return 0;
         var count=0;
+        // the single definitions, made once and again only after a block that matched: nothing before a match changes the method
+        Dictionary<LocalVariable,Instruction>? known=null;
         foreach(var depth in cfg.Blocks.ToArray())
         {
             if(!cfg.Blocks.Contains(depth) || depth.Successors.Count!=2
                 || depth.Instructions.LastOrDefault()?.OpCode!=OpCode.ConditionalJump)continue;
-            var defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
+            var defs=known??=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
                 .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1)
                 .ToDictionary(g=>g.Key,g=>g.Single());
             var match=InlineClassCastRecovery.TryMatch(depth,defs);
+            if(match!=null)known=null;
             if(match==null){Trace(method,depth,"no kernel match L"+InlineClassCastRecovery.MissLine+(InlineClassCastRecovery.MissLine==383?" "+InlineClassCastRecovery.MissDetail:""));continue;}
             if(match.Object is not LocalVariable {Type.IsValueType:false} source
                 || source.Type is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext){Trace(method,depth,"source");continue;}
@@ -351,11 +354,12 @@ public static class InlineClassTestRecovery
     {
         if(method.ControlFlowGraph is not { } cfg)return 0;
         var count=0;
+        Dictionary<LocalVariable,Instruction>? known=null;      // (as in Recover: made again after a block that has the kernel)
         foreach(var depth in cfg.Blocks.ToArray())
         {
             if(!cfg.Blocks.Contains(depth) || depth.Successors.Count!=2 || depth.Successors.Distinct().Count()!=2
                || depth.Instructions.LastOrDefault() is not {OpCode:OpCode.ConditionalJump,Operands:[Block jumpTarget,LocalVariable condition]})continue;
-            var defs=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
+            var defs=known??=cfg.Instructions.Where(i=>i.Destination is LocalVariable)
                 .GroupBy(i=>(LocalVariable)i.Destination!).Where(g=>g.Count()==1).ToDictionary(g=>g.Key,g=>g.Single());
             IOperand Resolve(IOperand value)
             {
@@ -402,6 +406,7 @@ public static class InlineClassTestRecovery
                 equality=i;break;
             }
             if(equality==null){Trace(method,depth,"value test: no hierarchy compare in b"+ancestor.ID);continue;}
+            known=null;
             var flag=(LocalVariable)equality.Destination!;
             // the kernel: the compare's backward slice inside A (only pure loads / arithmetic, used by nothing else)
             var kernel=new HashSet<Instruction>{equality};var work=new Stack<Instruction>();work.Push(equality);

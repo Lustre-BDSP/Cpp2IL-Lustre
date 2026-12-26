@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -15,13 +16,22 @@ public static class ByRefOnlyLocalTyping
     public static int Run(MethodAnalysisContext method)
     {
         if (method.ControlFlowGraph is not { } graph) return 0;
+        // Only a local whose address is a call's argument can become T: found in one walk, so that a method with thousands of untyped
+        // locals is not walked once for each. Nothing below changes an instruction.
+        var instructions = graph.Instructions;
+        var passed = new HashSet<LocalVariable>(ReferenceEqualityComparer.Instance);
+        foreach (var instruction in instructions)
+            if (instruction.OpCode is OpCode.Call or OpCode.CallVoid)
+                foreach (var operand in instruction.Operands)
+                    if (operand is AddressOf { Target: LocalVariable taken }) passed.Add(taken);
+        if (passed.Count == 0) return 0;
         var count = 0;
-        foreach (var local in method.Locals.Where(l => l.Type == null && !l.IsThis && l.ParameterIndex < 0 && !l.IsReturnBuffer).ToList())
+        foreach (var local in method.Locals.Where(l => passed.Contains(l) && l.Type == null && !l.IsThis && l.ParameterIndex < 0 && !l.IsReturnBuffer).ToList())
         {
             TypeAnalysisContext? element = null;
             var ok = true;
             var addressed = false;
-            foreach (var instruction in graph.Instructions)
+            foreach (var instruction in instructions)
             {
                 for (var o = 0; o < instruction.Operands.Count && ok; o++)
                 {

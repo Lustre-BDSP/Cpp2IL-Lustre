@@ -72,6 +72,10 @@ public static class NullEdgePhiConstant
             && graph.Instructions.Any(i => i is { OpCode: OpCode.Return, Operands: [LocalVariable returned] } && ReferenceEquals(returned, merged));
         var count = 0;
         DominatorInfo? dominance = null;
+        // Every phi edge taken from a predecessor that is there once, in the blocks' order, and the blocks that return: only operands
+        // change below, so each guard asks for dominance alone and does not walk the whole method again.
+        List<(Block Phi, Block From)>? phiEdges = null;
+        List<Block>? returning = null;
         foreach (var guard in graph.Blocks.ToList())
         {
             if (guard.Successors.Count != 2 || guard.Successors.Distinct().Count() != 2
@@ -106,14 +110,19 @@ public static class NullEdgePhiConstant
             if (zero.Predecessors.Count == 1 && ReferenceEquals(zero.Predecessors[0], guard))
             {
                 dominance ??= new DominatorInfo(graph);
-                foreach (var block in graph.Blocks)
+                if (phiEdges == null)
                 {
-                    if (!block.Instructions.Any(i => i.OpCode == OpCode.Phi)) continue;
-                    foreach (var from in block.Predecessors.Distinct())
-                        if (!(ReferenceEquals(block, phiBlock) && ReferenceEquals(from, edgeFrom)) && block.Predecessors.Count(p => ReferenceEquals(p, from)) == 1
-                            && dominance.Dominates(zero, from))
-                            edges.Add((block, from));
+                    phiEdges = new();
+                    foreach (var block in graph.Blocks)
+                    {
+                        if (!block.Instructions.Any(i => i.OpCode == OpCode.Phi)) continue;
+                        foreach (var from in block.Predecessors.Distinct())
+                            if (block.Predecessors.Count(p => ReferenceEquals(p, from)) == 1) phiEdges.Add((block, from));
+                    }
                 }
+                foreach (var (block, from) in phiEdges)
+                    if (!(ReferenceEquals(block, phiBlock) && ReferenceEquals(from, edgeFrom)) && dominance.Dominates(zero, from))
+                        edges.Add((block, from));
             }
             // (gap-verify r8) the tested value returned in a block only the zero edge reaches, from a method returning a pointer /
             // native word / integer: `return x == null ? null : x.P()` with the null x itself left in X0 (BTL_CLIENT.GetRecordData:
@@ -121,7 +130,8 @@ public static class NullEdgePhiConstant
             if (wordReturn && zero.Predecessors.Count == 1 && ReferenceEquals(zero.Predecessors[0], guard))
             {
                 dominance ??= new DominatorInfo(graph);
-                foreach (var block in graph.Blocks)
+                returning ??= graph.Blocks.Where(b => b.Instructions.Any(i => i.OpCode == OpCode.Return)).ToList();
+                foreach (var block in returning)
                 {
                     if (!dominance.Dominates(zero, block)) continue;
                     foreach (var ret in block.Instructions)
