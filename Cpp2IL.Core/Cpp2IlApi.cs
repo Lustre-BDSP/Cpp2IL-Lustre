@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -135,6 +136,11 @@ public static class Cpp2IlApi
             lib.Binary?.ReleaseViews();
             lib.Metadata?.ReleaseViews();
         }
+        if (Analysis.MethodBudget.Phone && CurrentAppContext is { } model)
+        {
+            try { TakeApart(model); }
+            catch (Exception e) { Logger.InfoNewline("The model was not taken apart: " + e.Message); }     // (it only costs memory)
+        }
         CurrentAppContext = null;
         // (gen-mem 2026-12-12) the static state one run leaves behind: per-binary tables keyed by address or read from the
         // profile, which the next run (possibly another game) must not see and the host must not keep. Caches keyed by the
@@ -144,6 +150,48 @@ public static class Cpp2IlApi
         Analysis.NativeStructCopyRecovery.ResetRunState();
         Utils.WasmUtils.ResetRunState();
         StableNameDotNet.StableNameGenerator.RenamedTypes.Clear();
+    }
+
+    // A phone's runtime (IL2CPP) looks for references conservatively: one stale address on a worker thread's stack keeps the object it points at, and
+    // through the links between them the whole model, 800 MB. So its large parts forget each other, and the caches that hang on them are emptied.
+    private static void TakeApart(ApplicationAnalysisContext model)
+    {
+        var lib = model.LibCpp2IlContext;
+        var parts = new List<object>();
+        foreach (var assembly in model.Assemblies)
+        {
+            parts.AddRange(assembly.Types);
+            parts.Add(assembly);
+        }
+        parts.Add(model);
+        if (lib?.Binary is { } binary) parts.Add(binary);
+        if (lib?.Metadata is { } metadata) parts.Add(metadata);
+        if (lib != null) parts.Add(lib);
+
+        const System.Reflection.BindingFlags own = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                                                   | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+        var links = new Dictionary<Type, List<System.Reflection.FieldInfo>>();
+        foreach (var part in parts)
+        {
+            var type = part.GetType();
+            if (!links.TryGetValue(type, out var fields))
+            {
+                links[type] = fields = [];
+                for (var t = type; t != null && t != typeof(object); t = t.BaseType)
+                    foreach (var field in t.GetFields(own))
+                        if (!field.FieldType.IsValueType && !field.FieldType.IsPointer) fields.Add(field);
+            }
+            foreach (var field in fields) field.SetValue(part, null);
+        }
+
+        foreach (var type in typeof(Cpp2IlApi).Assembly.GetTypes())
+        {
+            if (type.ContainsGenericParameters) continue;
+            foreach (var field in type.GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
+                                                 | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                if (field.FieldType.IsGenericType && field.FieldType.GetGenericTypeDefinition() == typeof(System.Runtime.CompilerServices.ConditionalWeakTable<,>))
+                    field.FieldType.GetMethod("Clear")?.Invoke(field.GetValue(null), null);
+        }
     }
 
     private static bool IsLibInitialized()
