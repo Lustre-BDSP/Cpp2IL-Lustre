@@ -27,7 +27,7 @@ namespace Cpp2IL.Core.Analysis;
 /// </summary>
 public static class MethodBudget
 {
-    private static bool Phone => OperatingSystem.IsAndroid() || OperatingSystem.IsIOS() || Environment.GetEnvironmentVariable("CPP2IL_PHONE_MODE") == "1";
+    internal static bool Phone => OperatingSystem.IsAndroid() || OperatingSystem.IsIOS() || Environment.GetEnvironmentVariable("CPP2IL_PHONE_MODE") == "1";
 
     private static int Env(string name, int fallback) => int.TryParse(Environment.GetEnvironmentVariable(name), out var v) ? v : fallback;
 

@@ -71,7 +71,7 @@ public static class StageClock
     {
         var now = Stopwatch.GetTimestamp();
         var cpu = Environment.CpuUsage.TotalTime;
-        var contentions = Monitor.LockContentionCount;
+        var contentions = Analysis.MethodBudget.Phone ? 0 : Monitor.LockContentionCount;     // (IL2CPP, a phone's runtime, does not count them: the call ends the process)
         var pause = GC.GetTotalPauseDuration();
         var wallMs = (now - _wall) * 1000.0 / Stopwatch.Frequency;
         var cpuMs = (cpu - _cpu).TotalMilliseconds;
