@@ -16,7 +16,7 @@ namespace Cpp2IL.Core.Analysis;
 /// <list type="bullet">
 /// <item>CPP2IL_WORKERS: parallel workers of the method stage (default: every core; phones 1).</item>
 /// <item>CPP2IL_METHOD_MEMORY_BUDGET_MB: budget mode (default off; phones 512). Methods of more than CPP2IL_ALONE_METHOD_BYTES
-/// native bytes (default 16000) run after the parallel stage, one at a time on a 256 MB-stack thread, the heap collected before
+/// native bytes (default 16000) run before the parallel stage, one at a time on a 256 MB-stack thread, the heap collected before
 /// each; while one runs a watchdog samples the managed heap, and when the growth passes the valve (CPP2IL_BUDGET_VALVE_MB, default
 /// the budget) it forces a full collection (at most once per CPP2IL_BUDGET_VALVE_INTERVAL_MS, default 1000): a method whose LIVE
 /// growth is still over the budget is abandoned at its next pass boundary (or on OutOfMemoryException) and becomes a marker

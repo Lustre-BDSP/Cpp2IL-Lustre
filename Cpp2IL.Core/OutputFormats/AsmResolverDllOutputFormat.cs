@@ -320,7 +320,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         // a 256 MB stack (a recursive walk over a straight-line method of tens of thousands of blocks must not overflow a pool
         // thread's 1.5 MB and take the process down), largest first so the longest one does not start last:
         //  - default: beside the parallel stage, on a quarter of the workers' count of such threads (at least one);
-        //  - budget mode (CPP2IL_METHOD_MEMORY_BUDGET_MB, phones): after the parallel stage, one at a time, each alone in the heap
+        //  - budget mode (CPP2IL_METHOD_MEMORY_BUDGET_MB, phones): before the parallel stage, while the bodies of all others hold no memory yet, one at a time, each alone in the heap
         //    and under the budget (Analysis.MethodBudget); over budget it becomes a marker body and generation goes on.
         var threshold = Analysis.MethodBudget.AloneBytes;
         var big = work.Where(p => p.Method.RawBytes.Length > threshold).OrderByDescending(p => p.Method.RawBytes.Length).ToList();
@@ -373,21 +373,24 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         var workers = Analysis.MethodBudget.Workers;
         var cores = workers > 0 ? workers : Environment.ProcessorCount;
         Logger.VerboseNewline($"Method stage: {work.Count} methods on {cores} workers, {big.Count} over {threshold} bytes"
-                              + (budgetMode ? " alone afterwards" : " beside them"), "DllOutput");
-        var bigThreads = !budgetMode && big.Count > 0 ? StartBigThreads(Math.Min(big.Count, Math.Max(1, cores / 4)), false) : [];
-        Parallel.ForEach(Partitioner.Create(work, true), new ParallelOptions { MaxDegreeOfParallelism = workers }, pair => FillMeasured(pair, false));
-        if (budgetMode && big.Count > 0)
+                              + (budgetMode ? " alone before them" : " beside them"), "DllOutput");
+        void Join(List<System.Threading.Thread> bigThreads)
         {
-            bigThreads = StartBigThreads(1, true);
-            Logger.InfoNewline($"Budget mode: {big.Count} methods over {threshold} bytes run alone (budget {Analysis.MethodBudget.BudgetMb} MB)", "DllOutput");
+            foreach (var thread in bigThreads) thread.Join();
+            if (_bigFailures is { IsEmpty: false } bigFailures) throw new AggregateException(bigFailures);
         }
-        foreach (var thread in bigThreads) thread.Join();
-        if (_bigFailures is { IsEmpty: false } bigFailures) throw new AggregateException(bigFailures);
+
         if (budgetMode && big.Count > 0)
         {
+            Logger.InfoNewline($"Budget mode: {big.Count} methods over {threshold} bytes run alone (budget {Analysis.MethodBudget.BudgetMb} MB)", "DllOutput");
+            Join(StartBigThreads(1, true));
             GC.Collect();
             Logger.InfoNewline($"Budget mode: {Analysis.MethodBudget.ValveCollections} collections forced by the budget watchdog", "DllOutput");
+            StageClock.Mark("largest methods");
         }
+        var beside = !budgetMode && big.Count > 0 ? StartBigThreads(Math.Min(big.Count, Math.Max(1, cores / 4)), false) : [];
+        Parallel.ForEach(Partitioner.Create(work, true), new ParallelOptions { MaxDegreeOfParallelism = workers }, pair => FillMeasured(pair, false));
+        Join(beside);
         Analysis.MethodBudget.WriteReport();
     }
 
