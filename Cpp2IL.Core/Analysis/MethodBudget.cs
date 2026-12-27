@@ -14,7 +14,7 @@ namespace Cpp2IL.Core.Analysis;
 /// (BDSP fork) How many workers fill method bodies and what one method may cost - for the generator running inside the player on
 /// a phone (2-4 GB for the whole app), where a method's analysis must never take the process down.
 /// <list type="bullet">
-/// <item>CPP2IL_WORKERS: parallel workers of the method stage (default: every core; phones 2).</item>
+/// <item>CPP2IL_WORKERS: parallel workers of the method stage (default: every core; phones 1).</item>
 /// <item>CPP2IL_METHOD_MEMORY_BUDGET_MB: budget mode (default off; phones 512). Methods of more than CPP2IL_ALONE_METHOD_BYTES
 /// native bytes (default 16000) run after the parallel stage, one at a time on a 256 MB-stack thread, the heap collected before
 /// each; while one runs a watchdog samples the managed heap, and when the growth passes the valve (CPP2IL_BUDGET_VALVE_MB, default
@@ -32,7 +32,7 @@ public static class MethodBudget
     private static int Env(string name, int fallback) => int.TryParse(Environment.GetEnvironmentVariable(name), out var v) ? v : fallback;
 
     /// <summary>MaxDegreeOfParallelism of the method stage (-1 = every core).</summary>
-    public static int Workers => GeneratorProfile.Workers ?? Env("CPP2IL_WORKERS", Phone ? 2 : -1);
+    public static int Workers => GeneratorProfile.Workers ?? Env("CPP2IL_WORKERS", Phone ? 1 : -1);
 
     /// <summary>Heap growth one method run alone may cause, in MB (0 = budget mode off).</summary>
     public static int BudgetMb => GeneratorProfile.MethodMemoryBudgetMb ?? Env("CPP2IL_METHOD_MEMORY_BUDGET_MB", Phone ? 512 : 0);
