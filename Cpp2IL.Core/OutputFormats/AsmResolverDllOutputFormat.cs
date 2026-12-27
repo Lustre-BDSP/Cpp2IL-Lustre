@@ -8,6 +8,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Builder;
+using AsmResolver.PE;
 using AsmResolver.PE.Builder;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using AssetRipper.CIL;
@@ -143,20 +144,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             }
         }
 
-        //Convert assembly definitions to PE files
-        var peImagesToWrite = ret
-            .AsParallel()
-            .Select(a => (image: a.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), name: a.ManifestModule.Name!))
-            .ToList();
-
-        Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
-
-        start = DateTime.Now;
-        Logger.Verbose("Building and writing managed PE files to disk...", "DllOutput");
-
-        //Save them
         var fileBuilder = new ManagedPEFileBuilder();
-        foreach (var (image, name) in peImagesToWrite)
+        void Save(PEImage image, string name)
         {
             var dllPath = Path.Combine(outputRoot, name);
             fileBuilder.CreateFile(image).Write(dllPath);
@@ -164,6 +153,32 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             // /deterministic), so the same inputs always give byte-identical DLLs and one SHA-256 can verify a user's output
             DeterministicMvid(dllPath);
         }
+
+        // (BDSP fork) on a phone one file after the other, each forgotten before the next: all of them at once were the whole run's peak
+        if (Analysis.MethodBudget.Phone)
+        {
+            foreach (var assembly in ret)
+            {
+                Save(assembly.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), assembly.ManifestModule.Name!);
+                GC.Collect();
+            }
+        }
+        else
+        {
+            //Convert assembly definitions to PE files
+            var peImagesToWrite = ret
+                .AsParallel()
+                .Select(a => (image: a.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), name: a.ManifestModule.Name!))
+                .ToList();
+
+            Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
+
+            start = DateTime.Now;
+            Logger.Verbose("Building and writing managed PE files to disk...", "DllOutput");
+
+            foreach (var (image, name) in peImagesToWrite) Save(image, name);
+        }
+        StageClock.Mark("files written");
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
