@@ -162,6 +162,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
                 Save(assembly.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), assembly.ManifestModule.Name!);
                 GC.Collect();
             }
+            try { Links.Cut(ret); }
+            catch (Exception e) { Logger.InfoNewline("The finished assemblies were not taken apart: " + e.Message, "DllOutput"); }     // (it only costs memory)
         }
         else
         {

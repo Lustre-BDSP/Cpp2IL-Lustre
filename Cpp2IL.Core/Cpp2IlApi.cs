@@ -152,8 +152,7 @@ public static class Cpp2IlApi
         StableNameDotNet.StableNameGenerator.RenamedTypes.Clear();
     }
 
-    // A phone's runtime (IL2CPP) looks for references conservatively: one stale address on a worker thread's stack keeps the object it points at, and
-    // through the links between them the whole model, 800 MB. So its large parts forget each other, and the caches that hang on them are emptied.
+    // See Utils.Links: the model's large parts forget each other (800 MB), and the caches that hang on them are emptied.
     private static void TakeApart(ApplicationAnalysisContext model)
     {
         var lib = model.LibCpp2IlContext;
@@ -168,21 +167,7 @@ public static class Cpp2IlApi
         if (lib?.Metadata is { } metadata) parts.Add(metadata);
         if (lib != null) parts.Add(lib);
 
-        const System.Reflection.BindingFlags own = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
-                                                   | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
-        var links = new Dictionary<Type, List<System.Reflection.FieldInfo>>();
-        foreach (var part in parts)
-        {
-            var type = part.GetType();
-            if (!links.TryGetValue(type, out var fields))
-            {
-                links[type] = fields = [];
-                for (var t = type; t != null && t != typeof(object); t = t.BaseType)
-                    foreach (var field in t.GetFields(own))
-                        if (!field.FieldType.IsValueType && !field.FieldType.IsPointer) fields.Add(field);
-            }
-            foreach (var field in fields) field.SetValue(part, null);
-        }
+        Utils.Links.Cut(parts);
 
         foreach (var type in typeof(Cpp2IlApi).Assembly.GetTypes())
         {
