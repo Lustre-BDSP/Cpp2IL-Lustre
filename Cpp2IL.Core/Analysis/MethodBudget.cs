@@ -63,8 +63,11 @@ public static class MethodBudget
     internal static void ThrowIfExceeded()
     {
         if (_budgetedThread && _exceeded)
-            throw new DecompilerException($"Method analysis passed the memory budget ({BudgetMb} MB of heap growth)");
+            throw new DecompilerException($"{ExceededText} ({BudgetMb} MB of heap growth)");
     }
+
+    private const string ExceededText = "Method analysis passed the memory budget";
+    internal static bool IsExceeded(Exception e) => e.Message.StartsWith(ExceededText, StringComparison.Ordinal);
 
     /// <summary>Runs one method alone: full collection first, a watchdog sampling the heap meanwhile. Returns the peak heap
     /// growth in bytes.</summary>

@@ -15,6 +15,9 @@ public static class GeneratorProfile
     public static string? EhHelpers;          // CPP2IL_EH_HELPERS
     public static int? Workers;               // CPP2IL_WORKERS (Analysis.MethodBudget)
     public static int? MethodMemoryBudgetMb;  // CPP2IL_METHOD_MEMORY_BUDGET_MB (Analysis.MethodBudget)
+    public static string? KeptBodiesPath;     // (gen-keep) the file of finished method bodies (Analysis.KeptBodies)
+    public static string? KeptBodiesIdentity;
+    public static int KeptBodiesTaken;        // how many the last run took from it
 
     internal static string? KeyFunctions => KeyFunctionsPath ?? Environment.GetEnvironmentVariable("CPP2IL_KEY_FUNCTIONS");
     internal static string? NativeImports => NativeImportsPath ?? Environment.GetEnvironmentVariable("CPP2IL_NATIVE_IMPORTS");
@@ -38,11 +41,16 @@ public static class InProcessGeneration
         public string UnityVersion = "2019.4.27f1";
         public int? Workers;                     // method-stage workers (null: CPP2IL_WORKERS, else every core / 2 on a phone)
         public int? MethodMemoryBudgetMb;        // null: CPP2IL_METHOD_MEMORY_BUDGET_MB, else off / 512 on a phone; 0 = off
+        public string? KeptBodiesPath;           // finished method bodies are kept in this file, and taken from it after a run that was stopped; whoever runs deletes it
+        public string? KeptBodiesIdentity;       // everything the bodies depend on (both inputs, the build, its lists and options): another one empties the file
         public Action<string, string>? Log;      // (level, message)
     }
 
     private static readonly object Gate = new();
     private static bool _initialized;
+
+    /// <summary>How many method bodies the last run took from <see cref="Options.KeptBodiesPath"/>.</summary>
+    public static int KeptBodiesTaken => GeneratorProfile.KeptBodiesTaken;
 
     public static void Run(Options options)
     {
@@ -57,6 +65,9 @@ public static class InProcessGeneration
             GeneratorProfile.EhHelpers = options.EhHelpers;
             GeneratorProfile.Workers = options.Workers;
             GeneratorProfile.MethodMemoryBudgetMb = options.MethodMemoryBudgetMb;
+            GeneratorProfile.KeptBodiesPath = options.KeptBodiesPath;
+            GeneratorProfile.KeptBodiesIdentity = options.KeptBodiesIdentity;
+            GeneratorProfile.KeptBodiesTaken = 0;
             try
             {
                 if (!_initialized)
@@ -93,6 +104,7 @@ public static class InProcessGeneration
                 try { Cpp2IlApi.ResetInternalState(); } catch (Exception) { }
                 Cpp2IlApi.RuntimeOptions = null;   // (gen-mem) it names the output format, which held the generated modules
                 GeneratorProfile.KeyFunctionsPath = GeneratorProfile.NativeImportsPath = GeneratorProfile.EhHelpers = null;
+                GeneratorProfile.KeptBodiesPath = GeneratorProfile.KeptBodiesIdentity = null;
                 GeneratorProfile.Workers = GeneratorProfile.MethodMemoryBudgetMb = null;
                 Logger.InfoLog -= info; Logger.WarningLog -= warn; Logger.ErrorLog -= error;
             }

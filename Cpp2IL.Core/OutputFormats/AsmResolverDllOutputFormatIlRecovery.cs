@@ -8,6 +8,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AssetRipper.CIL;
+using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
@@ -36,7 +37,15 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         // (gap-enginefields) public accessors of non-public engine/BCL fields the dump stripped (Keyframe.get_outWeight, Vector3Int.set_z)
         EngineFieldAccessorRecovery.PrepareAssemblies(context);
 
-        var assemblies = base.BuildAssemblies(context);
+        List<AssemblyDefinition> assemblies;
+        try { assemblies = base.BuildAssemblies(context); }
+        finally
+        {
+            // (what was finished is on the disk; its tables are not needed while the files are written)
+            GeneratorProfile.KeptBodiesTaken = _kept?.Taken ?? 0;
+            _kept?.Dispose();
+            _kept = null;
+        }
         // (gap-inline) CPP2IL_INLINE_TARGETS=<keys>: inlined copies of the edit layer's targets back to calls, once every body exists
         if (InlinedCallLift.TargetsFromEnvironment() is { } targets)
         {
@@ -46,6 +55,9 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         }
         return assemblies;
     }
+
+    // (gen-keep) the bodies of a run that was stopped, when the host gives a file for them
+    private KeptBodies? _kept;
 
     protected override void PrepareMethodBodies(ApplicationAnalysisContext context)
     {
@@ -95,6 +107,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             count += templates.Count;
         }
         Logger.InfoNewline($"Prepared {count} pure field-initialization constructor templates.");
+        if (GeneratorProfile.KeptBodiesPath is { } path) _kept = KeptBodies.Open(path, GeneratorProfile.KeptBodiesIdentity ?? "", context);
     }
 
     private static readonly Lazy<HashSet<ulong>?> OnlyRvas = new(() =>
@@ -123,6 +136,14 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         if (shouldSkip || (OnlyRvas.Value is { } only && !only.Contains(methodContext.Rva)))
         {
             FillMethodBodyWithStub(methodDefinition);
+            return;
+        }
+
+        if (_kept?.Take(methodDefinition, out var wasRecovered) == true)
+        {
+            Interlocked.Increment(ref TotalMethodCount);
+            if (wasRecovered) Interlocked.Increment(ref SuccessfulMethodCount);
+            methodContext.ReleaseGeneratedMethodData();
             return;
         }
 
@@ -168,10 +189,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
             Interlocked.Increment(ref SuccessfulMethodCount);
+            _kept?.Add(methodDefinition, true);
         }
         catch (Exception e)
         {
             HandleFailure(e);
+            // (a refusal of the analysis is final; what memory or a bug stopped is tried again)
+            if (e is DecompilerException && !MethodBudget.IsExceeded(e)) _kept?.Add(methodDefinition, false);
         }
 
         methodContext.ReleaseGeneratedMethodData();
