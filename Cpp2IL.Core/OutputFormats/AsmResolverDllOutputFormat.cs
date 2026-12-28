@@ -319,7 +319,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 #endif
 
         // (BDSP fork) CPP2IL_WORKERS caps the workers. Methods over CPP2IL_ALONE_METHOD_BYTES (16 KB) run on dedicated threads with
-        // a 256 MB stack (a recursive walk over a straight-line method of tens of thousands of blocks must not overflow a pool
+        // a 256 MB stack, or less where a device refuses that, DeepThread (a recursive walk over a straight-line method of tens of thousands of blocks must not overflow a pool
         // thread's 1.5 MB and take the process down), largest first so the longest one does not start last:
         //  - default: beside the parallel stage, on a quarter of the workers' count of such threads (at least one);
         //  - budget mode (CPP2IL_METHOD_MEMORY_BUDGET_MB, phones): before the parallel stage, while the bodies of all others hold no memory yet, one at a time, each alone in the heap
@@ -360,13 +360,15 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             var threads = new List<System.Threading.Thread>();
             for (var n = 0; n < count; n++)
             {
-                var thread = new System.Threading.Thread(() =>
+                try
                 {
-                    try { while (queue.TryDequeue(out var pair)) FillMeasured(pair, alone); }
-                    catch (Exception e) { failures.Enqueue(e); }
-                }, 256 * 1024 * 1024) { Name = "Cpp2IL big method " + n, IsBackground = true };
-                thread.Start();
-                threads.Add(thread);
+                    threads.Add(DeepThread.Start(() =>
+                    {
+                        try { while (queue.TryDequeue(out var pair)) FillMeasured(pair, alone); }
+                        catch (Exception e) { failures.Enqueue(e); }
+                    }, "Cpp2IL big method " + n, 256 * 1024 * 1024, m => Logger.InfoNewline(m, "DllOutput")));
+                }
+                catch (DeepThreadException) when (n > 0) { break; }   // (the ones that run take the whole queue)
             }
             _bigFailures = failures;
             return threads;
